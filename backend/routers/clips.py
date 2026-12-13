@@ -21,6 +21,27 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["clips"])
 
 
+async def _export_dimensions(job) -> tuple[int, int]:
+    """An upload can be edited before analysis has saved its first probe."""
+    from backend.services.frame_extractor import get_video_metadata
+
+    try:
+        width, height = map(int, (job.resolution or "").lower().split("x"))
+        if width > 0 and height > 0:
+            return width, height
+    except ValueError:
+        pass
+    if not job.file_path:
+        raise HTTPException(status_code=409, detail="Video source is not ready for export")
+    try:
+        meta = await get_video_metadata(job.file_path)
+        if meta["width"] > 0 and meta["height"] > 0:
+            return meta["width"], meta["height"]
+    except (OSError, RuntimeError, ValueError) as exc:
+        logger.warning("Could not probe export dimensions: %s", exc)
+    raise HTTPException(status_code=422, detail="Could not read the source video dimensions")
+
+
 def _seg_attr(seg, key: str, default=None):
     """Get attribute from a segment (dict or Pydantic model)."""
     if isinstance(seg, dict):
@@ -112,13 +133,7 @@ async def export_clip_endpoint(
     # the "extra text that wasn't in the editor" bug. No auto-population.
 
     # Parse video resolution for crop/subtitle positioning
-    vid_w, vid_h = 1920, 1080
-    if job.resolution:
-        try:
-            parts = job.resolution.split("x")
-            vid_w, vid_h = int(parts[0]), int(parts[1])
-        except (ValueError, IndexError):
-            pass
+    vid_w, vid_h = await _export_dimensions(job)
 
     # Gather scenes for subject tracking — include nearest boundary scenes
     # so _build_subject_keyframes can interpolate at clip edges rather than
@@ -522,13 +537,7 @@ async def export_full_video_endpoint(
     _fv_censor_on = (req.censor_enabled if req.censor_enabled is not None
                      else bool(settings.CENSOR_ENABLED_DEFAULT))
 
-    vid_w, vid_h = 1920, 1080
-    if job.resolution:
-        try:
-            parts = job.resolution.split("x")
-            vid_w, vid_h = int(parts[0]), int(parts[1])
-        except (ValueError, IndexError):
-            pass
+    vid_w, vid_h = await _export_dimensions(job)
 
     # Use all scenes for subject tracking across the full video
     full_subject_x = 50

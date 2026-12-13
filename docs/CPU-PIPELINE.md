@@ -62,7 +62,9 @@ After editing `.env`, run the Compose up command again.
 
 - The exporter keeps important cut and hold points under the FFmpeg
   expression limit. Animated zoom now uses a fixed output canvas. Failed
-  renders leave the previous file in place. MP4 edits keep off-keyframe
+  renders leave the previous file in place. Early exports probe the source
+  before analysis has saved the dimensions. The probe accounts for phone
+  rotation metadata. MP4 edits keep off-keyframe
   cuts from inheriting a long leading delay. Stream copy can still retain
   AAC packet padding or require a player that honors edit lists.
 - Audio analysis reads bounded blocks. Low-confidence retries read only the

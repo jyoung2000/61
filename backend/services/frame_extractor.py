@@ -234,6 +234,18 @@ async def get_video_metadata(video_path: str) -> dict:
         except (ValueError, IndexError, ZeroDivisionError):
             pass  # Malformed SAR — keep coded dimensions
 
+        # FFmpeg auto-rotates phone footage before applying crop filters.
+        # Prefer the display matrix over older container rotation tags.
+        rotation = next(
+            (entry["rotation"] for entry in video_stream.get("side_data_list", [])
+             if "rotation" in entry),
+            video_stream.get("tags", {}).get("rotate", 0),
+        )
+        try:
+            if round(float(rotation)) % 180 == 90:
+                w, h = h, w
+        except (TypeError, ValueError, OverflowError):
+            pass
         resolution = f"{w}x{h}"
         r_frame_rate = video_stream.get("r_frame_rate", "0/1")
         try:

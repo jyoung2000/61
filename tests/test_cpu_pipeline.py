@@ -291,3 +291,41 @@ def test_rerun_does_not_publish_empty_or_partial_tracks(pcm, monkeypatch):
     assert writes[-1]["transcript"][0].speaker == "Speaker 2"
     assert writes[-1]["transcript"][0].text == "after"
     assert "clips" not in writes[-1]
+
+
+def test_export_before_analysis_uses_source_dimensions(monkeypatch):
+    from backend.routers.clips import _export_dimensions
+    from backend.services import frame_extractor
+    from fastapi import HTTPException
+
+    seen = []
+    async def probe(path):
+        seen.append(path)
+        return {"width": 1280, "height": 720} if path == "upload" else {"width": 0, "height": 0}
+
+    monkeypatch.setattr(frame_extractor, "get_video_metadata", probe)
+    job = SimpleNamespace(file_path="upload", resolution="")
+    assert asyncio.run(_export_dimensions(job)) == (1280, 720)
+    job.resolution = "640x360"
+    assert asyncio.run(_export_dimensions(job)) == (640, 360)
+    assert seen == ["upload"]
+    job.file_path, job.resolution = "audio", "0x0"
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(_export_dimensions(job))
+    assert error.value.status_code == 422
+
+
+@pytest.mark.parametrize("rotation,expected", [(-90, "720x1280"), (90, "720x1280"), (180, "1280x720")])
+def test_display_rotation_matches_ffmpeg_crop_input(monkeypatch, rotation, expected):
+    from backend.services.frame_extractor import get_video_metadata
+
+    async def communicate():
+        stream = {"codec_type": "video", "width": 1280, "height": 720,
+                  "side_data_list": [{"rotation": rotation}], "tags": {"rotate": "0"}}
+        return json.dumps({"streams": [stream]}).encode(), b""
+
+    async def process(*args, **kwargs):
+        return SimpleNamespace(communicate=communicate, returncode=0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", process)
+    assert asyncio.run(get_video_metadata("phone.mp4"))["resolution"] == expected
