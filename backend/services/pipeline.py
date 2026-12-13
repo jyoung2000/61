@@ -6542,7 +6542,8 @@ async def _run_analysis_inner(job_id: str, resume: bool = False):
     _editorial_is_local = settings.resolve_ai_source("editorial") == "local"
     _editorial_local_fallback = bool(
         settings.EDITORIAL_LOCAL_FALLBACK and (settings.OLLAMA_HOST or "").strip())
-    if _editorial_is_local or _editorial_local_fallback:
+    _ollama_offline = "ollama" in getattr(orchestrator, "_unreachable", ())
+    if (_editorial_is_local or _editorial_local_fallback) and not _ollama_offline:
         try:
             from backend.services.local_models import select_local_editorial_models
             _local_editorial_models = await select_local_editorial_models(limit=2)
@@ -9186,8 +9187,9 @@ async def _run_analysis_inner(job_id: str, resume: bool = False):
                     try:
                         from backend.services.reframe_vlm_judge import (
                             vlm_spotcheck_framing)
-                        _vlm_pct = await vlm_spotcheck_framing(
-                            video_path, reframer_plan, clips)
+                        if not _ollama_offline:
+                            _vlm_pct = await vlm_spotcheck_framing(
+                                video_path, reframer_plan, clips)
                     except Exception as _vj_err:
                         logger.info("[%s] VLM spot-check skipped: %s",
                                     job_id, _vj_err)

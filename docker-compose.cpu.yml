@@ -27,6 +27,9 @@ services:
         required: false
     environment:
       PYTHONUNBUFFERED: "1"
+      # A missing optional service fails immediately on loopback. Resolving
+      # a nonexistent Docker service name can block each job for seconds.
+      OLLAMA_HOST: "${OLLAMA_HOST:-http://127.0.0.1:11434}"
       GPU_ACCELERATION_ENABLED: "false"
       GPU_STRICT_REMOTE: "false"
       WHISPER_CPU_KEEP_ALIVE_S: "${WHISPER_CPU_KEEP_ALIVE_S:-120}"
@@ -47,10 +50,12 @@ services:
   ollama:
     image: ollama/ollama:latest
     profiles: [ollama]
+    network_mode: "service:app"
     restart: unless-stopped
     volumes:
       - ollama_models:/root/.ollama
     environment:
+      OLLAMA_HOST: "127.0.0.1:11434"
       OLLAMA_MAX_LOADED_MODELS: "1"
       OLLAMA_NUM_PARALLEL: "1"
       OLLAMA_KEEP_ALIVE: "5m"

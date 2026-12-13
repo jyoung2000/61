@@ -329,3 +329,34 @@ def test_display_rotation_matches_ffmpeg_crop_input(monkeypatch, rotation, expec
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", process)
     assert asyncio.run(get_video_metadata("phone.mp4"))["resolution"] == expected
+
+
+@pytest.mark.parametrize("response,expected_calls", [("offline", 1), (404, 1), ("ambiguous", 5)])
+def test_optional_framing_stops_on_host_failure_only(monkeypatch, response, expected_calls):
+    import httpx
+    from backend.services import reframe_vlm_judge as judge
+
+    calls = []
+    async def post(client, *args, **kwargs):
+        calls.append(kwargs)
+        if response == "offline":
+            raise httpx.ConnectError("unreachable")
+        if response == 404:
+            return httpx.Response(404)
+        # A single unclear answer must not drop follow-up frames.
+        return httpx.Response(200, json={"response": "?" if len(calls) == 1 else "YES"})
+
+    def extract(*args):
+        Path(args[-1]).write_bytes(b"sample")
+        return True
+
+    monkeypatch.setattr(settings, "REFRAME_VLM_SPOTCHECK", True)
+    monkeypatch.setattr(settings, "OLLAMA_HOST", "http://127.0.0.1:11434")
+    monkeypatch.setattr(settings, "OLLAMA_PRIMARY_MODEL", "test")
+    monkeypatch.setattr(judge, "_extract_cropped_frame", extract)
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    plan = SimpleNamespace(crop_w=200, crop_h=300)
+    score = asyncio.run(judge.vlm_spotcheck_framing(
+        "video", plan, [{"start_time": 0, "end_time": 15}], max_frames=5))
+    assert len(calls) == expected_calls
+    assert score == (100.0 if response == "ambiguous" else None)

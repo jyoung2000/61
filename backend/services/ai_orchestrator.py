@@ -418,6 +418,8 @@ class AIOrchestrator:
 
         async def _validate_one(pname: str, provider) -> tuple[str, str | None]:
             """Returns (status_message, warning_or_None) for one provider."""
+            if pname in self._unreachable:
+                return ("", f"{pname} is offline, skipping it for this job")
             model_info = self._get_model_info(provider)
             try:
                 if pname == "openrouter":

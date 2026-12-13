@@ -43,7 +43,8 @@ varies. Selecting local speech does not disable every cloud integration.
 For LLM-based highlights, scoring or summaries, configure a provider.
 To run a local LLM server, start with `--profile ollama` before `up`, pull
 the desired model into that service and select it in Settings. The optional
-server listens inside the Compose network at `http://ollama:11434`.
+server shares the app network and listens on its private loopback at
+`http://127.0.0.1:11434`. Set `OLLAMA_HOST` for a separate server.
 `SELF_HOSTED_MODE=true` selects local backends for engines set to auto.
 After editing `.env`, run the Compose up command again.
 
@@ -73,6 +74,9 @@ After editing `.env`, run the Compose up command again.
 - OPUS decodes the target vocabulary. Repeat protection preserves dialogue
   separated in time. Rerunning speech on a completed job replaces subtitle
   tracks together and preserves clips, exports and existing speaker labels.
+- When the configured Ollama host is offline the job skips additional
+  model checks and optional framing requests. The geometric framing
+  score remains available. Signal-based ranking can still select clips.
 - The CPU build installs one headless OpenCV package. `pip check` still flags
   the GUI OpenCV dependencies of MediaPipe and Ultralytics, plus JAX and
   JAXlib for MediaPipe. The CPU runtime exercised FaceMesh and YOLO on a

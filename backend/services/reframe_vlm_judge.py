@@ -74,8 +74,13 @@ def _extract_cropped_frame(video_path: str, t: float, crop_w: int, crop_h: int,
         return False
 
 
+class _JudgeUnavailable(Exception):
+    """The remaining frames would target the same unavailable endpoint."""
+
+
 async def _ask_vlm(client, model: str, image_b64: str) -> Optional[bool]:
-    """One YES/NO framing judgment. None on failure/ambiguity."""
+    """Return None for an ambiguous frame. Signal host-wide failures separately."""
+    import httpx
     try:
         from backend.services import ollama_registry
         _url = f"{settings.OLLAMA_HOST.rstrip('/')}/api/generate"
@@ -91,6 +96,8 @@ async def _ask_vlm(client, model: str, image_b64: str) -> Optional[bool]:
             },
             timeout=60.0,
         )
+        if resp.status_code in (401, 403, 404):
+            raise _JudgeUnavailable(f"HTTP {resp.status_code}")
         if resp.status_code != 200:
             return None
         answer = (resp.json().get("response") or "").strip().upper()
@@ -99,6 +106,10 @@ async def _ask_vlm(client, model: str, image_b64: str) -> Optional[bool]:
         if answer.startswith("NO"):
             return False
         return None
+    except _JudgeUnavailable:
+        raise
+    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        raise _JudgeUnavailable(type(exc).__name__) from exc
     except Exception:
         return None
 
@@ -157,7 +168,11 @@ async def vlm_spotcheck_framing(video_path: str, plan, clips: list,
                     continue
                 with open(frame_path, "rb") as fh:
                     b64 = base64.b64encode(fh.read()).decode("ascii")
-                verdict = await _ask_vlm(client, model, b64)
+                try:
+                    verdict = await _ask_vlm(client, model, b64)
+                except _JudgeUnavailable as exc:
+                    logger.info("Stopping optional framing checks after %d requests (%s)", i + 1, exc)
+                    break
                 if verdict is True:
                     yes += 1
                 elif verdict is False:
