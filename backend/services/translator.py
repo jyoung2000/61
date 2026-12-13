@@ -1245,14 +1245,12 @@ async def translate_via_llm(
             "recognition: the words may be garbled, so translate what the "
             "scene and surrounding lines imply was said, staying plausible "
             "and brief. NEVER output the marker itself.\n"
-            if any(marks) else "")
+        )
         _ctx_txt = _context_block(
             ctx_before, ctx_after, prev_tail=prev_tail,
             batch_start_s=_seg_time(batch[0], "start") if batch else None)
         prompt = (
             f"You are a professional {src_name}->{tgt_name} subtitle translator.\n"
-            f"Translate EVERY one of the {len(lines)} numbered subtitle lines below into "
-            f"natural, fluent {tgt_name}.\n"
             "Rules:\n"
             f"- Translate ALL lines, including song lyrics, narration and exclamations. "
             f"NEVER leave a line in {src_name}.\n"
@@ -1310,11 +1308,14 @@ async def translate_via_llm(
             "line; no stutter or filler runs ('no no no no'). Each line is a "
             "clean, complete thought.\n"
             "- Exactly one output per input line; never merge, split, add or drop lines.\n"
-            f"- Output ONLY a JSON array of exactly {len(lines)} {tgt_name} strings, in order. "
-            "No commentary, no numbering.\n\n"
             f"{_brief_block}"
             f"{_auto_terms}"
+            "Batch context:\n"
             f"{_ctx_txt}"
+            f"Translate EVERY one of the {len(lines)} numbered subtitle lines below into "
+            f"natural, fluent {tgt_name}.\n"
+            f"- Output ONLY a JSON array of exactly {len(lines)} {tgt_name} strings, in order. "
+            "No commentary, no numbering.\n\n"
             f"Lines:\n{numbered}"
         )
         try:

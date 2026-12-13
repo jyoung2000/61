@@ -1,8 +1,9 @@
 fastapi==0.111.0
-uvicorn[standard]==0.30.0
+uvicorn[standard]==0.34.3
 python-multipart>=0.0.18
 websockets==12.0
-pydantic>=2.7.2,<3.0.0
+# Keep the FastAPI and FastMCP runtime on the tested Pydantic release.
+pydantic==2.12.5
 pydantic-settings>=2.5.2
 httpx==0.27.2
 # Fast JSON for the job.json / engine-checkpoint hot paths (multi-MB payloads
@@ -38,7 +39,7 @@ opencv-python-headless==4.10.0.84
 # Bounded: ultralytics declares GUI opencv-python as a dep — newer majors may
 # change that handling; the Dockerfile purge layer keeps cv2 canonical either way.
 ultralytics>=8.0.0,<9
-mcp>=1.8.0
+mcp==1.30.0
 # pyannote.audio 4.x requires torchaudio>=2.8 → torch>=2.8, which makes pip
 # UPGRADE torch to 2.12 (a huge CPU/cu13 wheel from the default index) during
 # this install — uninstalling the CUDA torch the Dockerfile pinned and bloating

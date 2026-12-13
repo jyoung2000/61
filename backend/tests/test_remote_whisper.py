@@ -335,6 +335,8 @@ def test_try_load_prefers_healthy_remote(monkeypatch):
 
 
 def test_try_load_force_local_skips_remote(monkeypatch):
+    # Exercise the absent-local-engine branch even on a host with cached weights.
+    monkeypatch.setitem(sys.modules, "faster_whisper", None)
     monkeypatch.setattr(settings, "WHISPER_REMOTE_URL", "http://gpu:11500", raising=False)
     monkeypatch.setattr(RA, "remote_whisper_healthy", lambda force=False: True)
     ai = AudioIntelligence(model_name="small")
@@ -345,6 +347,8 @@ def test_try_load_force_local_skips_remote(monkeypatch):
 
 
 def test_try_load_unhealthy_remote_falls_to_local(monkeypatch):
+    # Exercise the absent-local-engine branch even on a host with cached weights.
+    monkeypatch.setitem(sys.modules, "faster_whisper", None)
     monkeypatch.setattr(settings, "WHISPER_REMOTE_URL", "http://gpu:11500", raising=False)
     monkeypatch.setattr(RA, "remote_whisper_healthy", lambda force=False: False)
     ai = AudioIntelligence(model_name="small")
@@ -353,6 +357,8 @@ def test_try_load_unhealthy_remote_falls_to_local(monkeypatch):
 
 
 def test_try_load_unconfigured_never_probes(monkeypatch):
+    # Exercise the absent-local-engine branch even on a host with cached weights.
+    monkeypatch.setitem(sys.modules, "faster_whisper", None)
     called = {"n": 0}
 
     def probe(force=False):

@@ -60,7 +60,7 @@ def _rect_scale(kp: dict) -> float:
     return s if s > 0 else 1.0
 
 
-def _interp_sx(samples: List[Tuple[float, float]], t: float) -> Optional[int]:
+def _interp_sx(samples: List[Tuple[float, float]], t: float) -> Optional[float]:
     """Linear-interpolate subject_x% at absolute time ``t``.
 
     ``samples`` is the sorted ``(abs_t, sx_pct)`` path. Mirrors the planner's
@@ -70,19 +70,19 @@ def _interp_sx(samples: List[Tuple[float, float]], t: float) -> Optional[int]:
     if not samples:
         return None
     if t <= samples[0][0]:
-        return int(round(samples[0][1]))
+        return round(samples[0][1], 1)
     if t >= samples[-1][0]:
-        return int(round(samples[-1][1]))
+        return round(samples[-1][1], 1)
     for i in range(1, len(samples)):
         t0, s0 = samples[i - 1]
         t1, s1 = samples[i]
         if t0 <= t <= t1:
             span = t1 - t0
             if span < 1e-9:
-                return int(round(s1))
+                return round(s1, 1)
             frac = (t - t0) / span
-            return int(round(s0 + (s1 - s0) * frac))
-    return int(round(samples[-1][1]))
+            return round(s0 + (s1 - s0) * frac, 1)
+    return round(samples[-1][1], 1)
 
 
 def _interp_scale(samples: List[Tuple[float, float]], t: float) -> float:
@@ -113,11 +113,11 @@ def _windowed_samples(
     cached_plan: Optional[dict],
     clip_start: float = 0.0,
     clip_end: Optional[float] = None,
-) -> List[Tuple[float, int, float]]:
+) -> List[Tuple[float, float, float]]:
     """Shared builder: clip-relative ``(rel_t, sx_pct, scale)`` triples.
 
     Single source of truth for both the subject-x and zoom tracks so the two
-    always share an identical time basis. ``sx_pct`` is the clamped integer
+    always share an identical time basis. ``sx_pct`` is the clamped one-decimal
     crop centre percentage; ``scale`` is the motivated-zoom term (1.0 when the
     plan carries none). Fail-soft: returns ``[]`` on any malformed plan.
     """
@@ -170,12 +170,12 @@ def _windowed_samples(
         scale_series = [(t, sc) for t, _, sc in samples]
 
         # Keep only keypoints inside the clip window, rebased to clip-relative.
-        out: List[Tuple[float, int, float]] = []
+        out: List[Tuple[float, float, float]] = []
         for abs_t, sx, sc in samples:
             if abs_t < clip_start - 1e-6 or abs_t > clip_end_f + 1e-6:
                 continue
             rel_t = round(abs_t - clip_start, 3)
-            out.append((rel_t, int(round(max(0.0, min(100.0, sx)))), float(sc)))
+            out.append((rel_t, round(max(0.0, min(100.0, sx)), 1), float(sc)))
 
         # Seed boundaries by interpolating the planner's path at the clip
         # edges so a clip starting/ending mid-segment still tracks correctly.
@@ -197,7 +197,7 @@ def _windowed_samples(
         out.sort(key=lambda kf: kf[0])
 
         # Collapse keypoints sharing a timestamp (keep the last).
-        deduped: List[Tuple[float, int, float]] = []
+        deduped: List[Tuple[float, float, float]] = []
         for t, sx, sc in out:
             if deduped and abs(deduped[-1][0] - t) < 1e-4:
                 deduped[-1] = (t, sx, sc)
@@ -214,7 +214,7 @@ def keyframes_from_cached_render_plan(
     clip_end: Optional[float] = None,
     *args,
     **kwargs,
-) -> List[Tuple[float, int]]:
+) -> List[Tuple[float, float]]:
     """Convert a cached RenderPlan dict into clip-relative tracking keyframes.
 
     Returns a sorted list of ``(relative_time_sec, subject_x_pct)`` tuples for

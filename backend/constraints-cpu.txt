@@ -1,0 +1,8 @@
+# MediaPipe 0.10.21 declares NumPy 1.x and protobuf 4.x. Keep their
+# transitive consumers on compatible release lines in the CPU image.
+numpy==1.26.4
+protobuf>=4.25.3,<5
+ml-dtypes<0.6
+pandas<3
+google-api-core<2.30
+grpcio-status<1.63

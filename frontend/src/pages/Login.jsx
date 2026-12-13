@@ -328,7 +328,7 @@ export default function Login() {
           </button>
         </form>
 
-        {bootstrap && !bootstrap.has_users && (
+        {bootstrap?.initial_password_file && (
           <div
             style={{
               marginTop: 24,
@@ -344,9 +344,9 @@ export default function Login() {
             <b style={{ color: 'var(--text-primary, #f5f5f7)' }}>
               First run.
             </b>{' '}
-            The default admin is <Mono>Jadmin</Mono>. Check the server console
-            for the initial password, or set one via{' '}
-            <Mono>CLIPAI_ADMIN_PASSWORD</Mono> before starting.
+            Sign in as <Mono>Jadmin</Mono> with the password in{' '}
+            <Mono>data/auth/initial-admin-password.txt</Mono> on the server.
+            Change it after signing in.
           </div>
         )}
 

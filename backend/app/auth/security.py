@@ -117,12 +117,8 @@ def normalize_ip(ip_raw: Optional[str]) -> str:
 def compute_fingerprint(ip: str, user_agent: str) -> str:
     """Return a short hex digest binding the session to IP + UA.
 
-    Stable across requests from the same browser AND the same /24
-    (IPv4) or /48 (IPv6) network, so a tab reload after the ISP
-    re-leased the dynamic IP doesn't invalidate the session. Set the
-    env var ``CLIPAI_BIND_SESSION_TO_IP=false`` to disable the IP
-    component entirely (recommended for installs behind a load
-    balancer that rewrites the client IP per request).
+    Defaults to the normalized user agent to support roaming clients.
+    Set CLIPAI_BIND_SESSION_TO_IP=true to also bind to the client network.
     """
     bind_ip = os.environ.get("CLIPAI_BIND_SESSION_TO_IP", "false").lower() not in (
         "0", "false", "no", "off",

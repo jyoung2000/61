@@ -329,6 +329,9 @@ async def _release_whisper_vram(job_id: str):
 
         try:
             from backend.services.reframer_audio import AudioIntelligence
+            if str(AudioIntelligence._cached_device).startswith("cpu"):
+                AudioIntelligence.release_cpu_cache()
+                return
             if (AudioIntelligence._cached_engine is None
                     and AudioIntelligence._last_loaded_device == "remote"):
                 logger.info(
@@ -4209,6 +4212,9 @@ async def _background_post_processing(
         # export) resumes without re-paying the LLM pass.
         _tr_signature = {
             "src_hash": stage_checkpoints.transcript_hash(transcript),
+            "audio_options": (f"v2:tokens={settings.WHISPER_BATCHED_TIMESTAMPS};"
+                              f"reuse={settings.PIPELINE_REUSE_JOB_AUDIO};"
+                              f"normalizer={settings.WHISPER_PRECONDITION_NORMALIZER}"),
             "source_lang": source_lang or "auto",
             "target_lang": target_lang,
             "models": (
@@ -4327,9 +4333,11 @@ async def _background_post_processing(
         # translate workload. ``_music_markers`` were already held out, so a real
         # ``[♪ music ♪]`` is untouched; genuine short interjections are CAPPED (to
         # 3), not erased, by the dropper.
+        _refrains = set()
         if _trans_input:
             try:
                 from backend.services.transcript_dedup import (
+                    recurring_dialogue_starts,
                     collapse_adjacent_duplicates as _cad,
                     collapse_overlapping_duplicates as _cod,
                     drop_repetition_loops as _drl,
@@ -4344,8 +4352,9 @@ async def _background_post_processing(
                 _trans_input, _sr = _crr(_trans_input)
                 _trans_input, _sa = _cad(_trans_input)
                 _trans_input, _so = _cod(_trans_input)
-                _trans_input, _ss = _dsd(_trans_input)
-                _trans_input, _sl = _drl(_trans_input)
+                _refrains = recurring_dialogue_starts(_trans_input)
+                _trans_input, _ss = _dsd(_trans_input, protected_starts=_refrains)
+                _trans_input, _sl = _drl(_trans_input, protected_starts=_refrains)
                 # Sentence-level near-dups MUST die on the source side: once
                 # each copy is translated independently, the wording diverges
                 # and the translated-side dedup can no longer match them
@@ -4357,7 +4366,7 @@ async def _background_post_processing(
                 # again at 7:24, 99 s later, with different cue boundaries
                 # that defeat the run-level collapse); sung cues are exempt
                 # inside the dropper so a repeating chorus survives.
-                _trans_input, _sn = _drs_src(_trans_input, window_s=120.0)
+                _trans_input, _sn = _drs_src(_trans_input, window_s=120.0, protected_starts=_refrains)
                 # Whisper hallucinates outro formula words (次回 / 予告 /
                 # "Preview") over the mid-episode eyecatch sting — drop them
                 # before they get translated; the real end-of-episode preview
@@ -5419,7 +5428,8 @@ async def _background_post_processing(
                 _sd = 0
                 if bool(getattr(settings, "SUBTITLE_SENTENCE_DEDUP_ENABLED", True)):
                     from backend.services.transcript_dedup import drop_repeated_sentences
-                    _tl, _sd = drop_repeated_sentences(_tl)
+                    _tl, _sd = drop_repeated_sentences(
+                        _tl, protected_starts=None if _used_whisper_native or _used_llm else _refrains)
                 # Runs of parenthetical-only stage directions ("(Heavy
                 # breathing)" ×4 on run 45) collapse to the first cue —
                 # one direction reads fine, a run reads as filler.
@@ -5598,7 +5608,9 @@ async def _background_post_processing(
                                     job_id, _tidy_n)
                 except Exception:
                     pass
-                _san, _san_changed = sanitize_translated_transcript(_translated_out, target_lang)
+                _san, _san_changed = sanitize_translated_transcript(
+                    _translated_out, target_lang,
+                    protected_starts=None if _used_whisper_native or _used_llm else _refrains)
                 if _san_changed:
                     logger.info("[%s] Sanitized translated_transcript before persist: %d → %d",
                                 job_id, len(_translated_out), len(_san))
@@ -5788,7 +5800,8 @@ async def _background_post_processing(
                             job_id, _pre_burst, len(_translated_out),
                             "; ".join(_bursts[:6]))
                     _pre_echo = len(_translated_out)
-                    _translated_out, _echoes = suppress_echo_cues(_translated_out)
+                    _translated_out, _echoes = suppress_echo_cues(
+                        _translated_out, protected_starts=None if _used_whisper_native or _used_llm else _refrains)
                     if _echoes:
                         logger.info(
                             "[%s] Echo suppression: %d → %d cue(s), dropped %s",
@@ -7160,6 +7173,11 @@ async def _run_analysis_inner(job_id: str, resume: bool = False):
     # hit this is already the matched SHA; on a fresh extract it's filled in
     # once hashing succeeds below.
     _source_sha256_local = getattr(job, "source_sha256", "") or ""
+    from backend.services.pipeline_helpers import build_precondition_filters
+    _audio_filters = build_precondition_filters(
+        settings.WHISPER_AUDIO_PRECONDITION, metadata["duration"],
+        settings.WHISPER_PRECONDITION_DENOISE_MAX_MIN,
+        settings.WHISPER_PRECONDITION_NORMALIZER) or "raw"
     cached_extraction = None
     if not _force_reextract:
         try:
@@ -7177,6 +7195,7 @@ async def _run_analysis_inner(job_id: str, resume: bool = False):
                 audio_path=audio_path,
                 expected_sha=_expected_sha,
                 precomputed_sha=_probe_sha,
+                audio_filters=_audio_filters,
             )
         except Exception as _ce:
             logger.info("[%s] Cache probe failed (%s); falling back to fresh extract", job_id, _ce)
@@ -7226,7 +7245,7 @@ async def _run_analysis_inner(job_id: str, resume: bool = False):
         # Persist a tiny sidecar manifest so future cache hits can reconstruct
         # frame timestamps + scene cuts without ffprobe / ffmpeg re-runs.
         try:
-            _write_extraction_manifest(frames_dir, _frames, _scene_cuts)
+            _write_extraction_manifest(frames_dir, _frames, _scene_cuts, _audio_filters)
         except Exception:
             pass
         # Persist the source SHA so re-analyze runs can skip re-extracting.
@@ -7262,7 +7281,10 @@ async def _run_analysis_inner(job_id: str, resume: bool = False):
         if scene_cut_timestamps:
             await database.update_job_status(job_id, scene_cut_timestamps=scene_cut_timestamps)
     else:
-        _overlap_extract = bool(getattr(settings, "PIPELINE_OVERLAP_EXTRACTION", True))
+        # An older audio.wav remains visible until the atomic replacement.
+        # In that case finish extraction before allowing any reader to reuse it.
+        _overlap_extract = (bool(getattr(settings, "PIPELINE_OVERLAP_EXTRACTION", True))
+                            and not os.path.isfile(audio_path))
         if _overlap_extract:
             # Kick it off now; it runs while vocal-sep + perceive execute and is
             # joined just before the first consumer (clip detection).
@@ -7556,7 +7578,10 @@ async def _run_analysis_inner(job_id: str, resume: bool = False):
             f"{bool(getattr(settings, 'VOCAL_SEPARATION_ENABLED', False))}:"
             f"{getattr(settings, 'VOCAL_SEPARATION_MODEL', 'htdemucs')}"
         ),
-        planner_fingerprint=_planner_fingerprint(),
+        planner_fingerprint=(
+            f"{_planner_fingerprint()};audio={_audio_filters};"
+            f"tokens={settings.WHISPER_BATCHED_TIMESTAMPS};reuse={settings.PIPELINE_REUSE_JOB_AUDIO}"
+        ),
         # Configured ASR model — switching Whisper models must invalidate the
         # saved transcript instead of silently reusing it on resume.
         asr_model=str(getattr(settings, "WHISPER_MODEL", "small") or "small"),

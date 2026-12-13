@@ -100,19 +100,12 @@ class SpeakerDiarizer:
         log = get_logger()
         log.start_timer('diarize')
 
+        from backend.services.reframer_audio import _extract_pass_audio, _shared_job_audio
+        owned = None
         try:
-            # Extract audio to temp WAV
-            import tempfile
-            audio_path = tempfile.mktemp(suffix='.wav')
-            subprocess.run([
-                'ffmpeg', '-y', '-i', video_path,
-                '-vn', '-acodec', 'pcm_s16le', '-ar', '16000', '-ac', '1',
-                audio_path
-            ], capture_output=True, timeout=120)
-
-            if not os.path.exists(audio_path):
-                log.log_error('PERCEIVE', 'Audio extraction failed')
-                return {}
+            audio_path = _shared_job_audio(video_path, duration_ms)
+            if not audio_path:
+                owned = audio_path = _extract_pass_audio(video_path, "clipai_speakers_")
 
             # Run diarization
             diarization = self.pipeline(audio_path)
@@ -122,14 +115,8 @@ class SpeakerDiarizer:
             for turn, _, speaker in diarization.itertracks(yield_label=True):
                 start_ms = int(turn.start * 1000)
                 end_ms = int(turn.end * 1000)
-                for t in range(start_ms, end_ms, 200):
+                for t in range((start_ms // 100) * 100, end_ms, 200):
                     timeline[t] = speaker
-
-            # Cleanup
-            try:
-                os.remove(audio_path)
-            except Exception:
-                pass
 
             elapsed = log.stop_timer('diarize')
             n_speakers = len(set(timeline.values()))
@@ -141,5 +128,9 @@ class SpeakerDiarizer:
         except Exception as e:
             log.log_error('PERCEIVE', f'Diarization failed: {e}')
             return {}
-
-
+        finally:
+            if owned:
+                try:
+                    os.remove(owned)
+                except OSError:
+                    pass

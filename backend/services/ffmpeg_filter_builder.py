@@ -328,44 +328,10 @@ def _build_piecewise_x_expr(keypoints, src_w, src_h, crop_w) -> str:
     if not keypoints:
         return "0"
 
-    if len(keypoints) == 1:
-        px, _, _, _ = keypoints[0].rect.to_pixels(src_w, src_h)
-        return str(px)
+    from backend.services.crop_path import linear_crop_expr
 
-    # Build nested if(lt(t,...), ...) expression
-    # For each segment between keypoints i and i+1:
-    #   x = x_i + (x_{i+1} - x_i) * (t - t_i) / (t_{i+1} - t_i)
-    expr = ""
-    for i in range(len(keypoints) - 1):
-        t0 = keypoints[i].t
-        t1 = keypoints[i + 1].t
-        px0, _, _, _ = keypoints[i].rect.to_pixels(src_w, src_h)
-        px1, _, _, _ = keypoints[i + 1].rect.to_pixels(src_w, src_h)
-
-        dt = t1 - t0
-        if dt <= 0:
-            continue
-
-        dx = px1 - px0
-        # Linear interpolation: px0 + dx * (t - t0) / dt
-        if dx == 0:
-            segment_expr = str(px0)
-        else:
-            segment_expr = f"{px0}+{dx}*(t-{t0:.3f})/{dt:.3f}"
-
-        if i == 0:
-            expr = f"if(lt(t\\,{t1:.3f})\\,{segment_expr}\\,"
-        elif i < len(keypoints) - 2:
-            expr += f"if(lt(t\\,{t1:.3f})\\,{segment_expr}\\,"
-        else:
-            # Last segment — no condition needed, just the expression
-            expr += segment_expr
-
-    # Close all the if() parentheses
-    close_count = max(0, len(keypoints) - 2)
-    expr += ")" * close_count
-
-    return expr
+    points = [(kp.t, kp.rect.to_pixels(src_w, src_h)[0]) for kp in keypoints]
+    return linear_crop_expr(points, budget=80)
 
 
 def _filter_wide_master(op, label, tgt_w, tgt_h, start, end) -> str:

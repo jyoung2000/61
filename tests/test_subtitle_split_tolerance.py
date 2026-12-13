@@ -12,11 +12,11 @@ from backend.models import TranscriptSegment as TS
 from backend.services.subtitle_formatter import enforce_readability
 
 
-# ~52 non-space chars in 2.0s ≈ 26 cps — over the 20 cap but under 20×1.5=30.
+# 52 Latin characters including spaces in 2.0s = 26 cps — over the 20 cap but under 20×1.5=30.
 # The next cue is a DIFFERENT speaker starting right after, so this line can't
 # merge into it and has no idle time to extend into: the only way to satisfy a
 # strict cap would be to split. Tolerance should keep it whole instead.
-_LINE = "and it is your boobs over here and they really do feel so soft now"
+_LINE = "the train is leaving and we have to catch it on time"
 
 
 def _run(tol):

@@ -7,6 +7,7 @@ the formatter (defensive against dict vs pydantic, range-filtered captions)
 and the best-effort writer.
 """
 
+import csv
 import os
 import tempfile
 
@@ -51,8 +52,8 @@ _EXPORT = {"start": 60.0, "end": 95.0, "export_quality": "1080p",
 
 
 def test_sidecar_path_swaps_extension():
-    assert cs.sidecar_path_for("/x/[1080P] A.mp4") == "/x/[1080P] A.txt"
-    assert cs.sidecar_path_for("/x/clip.MP4") == "/x/clip.txt"
+    assert cs.sidecar_path_for("/x/[1080P] A.mp4") == "/x/[1080P] A.csv"
+    assert cs.sidecar_path_for("/x/clip.MP4") == "/x/clip.csv"
 
 
 def test_format_contains_all_seo_sections():
@@ -100,9 +101,12 @@ def test_write_creates_file_and_returns_path():
     with tempfile.TemporaryDirectory() as d:
         out = os.path.join(d, "[1080P] The ONE Morning Habit.mp4")
         path = cs.write_clip_seo_sidecar(job, 3, out, export_info=_EXPORT)
-        assert path == os.path.join(d, "[1080P] The ONE Morning Habit.txt")
+        assert path == os.path.join(d, "[1080P] The ONE Morning Habit.csv")
         assert os.path.isfile(path)
-        assert "VIRAL SCORE" in open(path, encoding="utf-8").read()
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            row, = csv.DictReader(f)
+        assert row["viral_score"] == "87"
+        assert row["clip_file"] == os.path.basename(out)
 
 
 def test_write_is_best_effort_for_unknown_clip():
@@ -114,7 +118,9 @@ def test_write_is_best_effort_for_unknown_clip():
         path = cs.write_clip_seo_sidecar(job, 999, out, export_info=_EXPORT)
         assert path and os.path.isfile(path)
         body = open(path, encoding="utf-8").read()
-        assert "EXPORT DETAILS" in body
+        row, = csv.DictReader(body.splitlines())
+        assert row["export_quality"] == "1080p"
+        assert row["aspect_ratio"] == "9:16"
         # Captions still resolve from the job transcript within the window.
         assert "You're doing mornings wrong." in body
 

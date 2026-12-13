@@ -36,8 +36,8 @@ def _rect_for_left(left_px: int) -> Rect:
     return Rect(x=left_px / SRC_W, y=0.0, w=CW, h=1.0)
 
 
-def _expected_center_pct(left_px: int) -> int:
-    return round((left_px + CROP_W / 2) / SRC_W * 100)
+def _expected_center_pct(left_px: int) -> float:
+    return round((left_px + CROP_W / 2) / SRC_W * 100, 1)
 
 
 def _plan_dict():
@@ -64,9 +64,9 @@ def _plan_dict():
 def test_full_clip_round_trips_crop_centers():
     kfs = keyframes_from_cached_render_plan(_plan_dict(), clip_start=0.0, clip_end=10.0)
     # Times preserved, positions are the crop CENTRE as a 0-100 percentage.
-    assert kfs[0] == (0.0, _expected_center_pct(0))      # (0.0, 16)
+    assert kfs[0] == (0.0, _expected_center_pct(0))      # (0.0, 15.8)
     assert (5.0, _expected_center_pct(656)) in kfs        # (5.0, 50)
-    assert kfs[-1] == (10.0, _expected_center_pct(328))   # (10.0, 33)
+    assert kfs[-1] == (10.0, _expected_center_pct(328))   # (10.0, 32.9)
     # It must be a genuine dynamic track, not a collapsed static value.
     assert len({x for _, x in kfs}) >= 3
 
@@ -78,7 +78,7 @@ def test_sub_clip_is_rebased_and_boundary_seeded():
     assert kfs[0][0] == 0.0                       # rebased to clip-relative
     assert kfs[-1][0] == 5.0                      # clip_dur = 7.5 - 2.5
     # Seed at clip_start=2.5 = halfway between center 16% (t0) and 50% (t5).
-    assert kfs[0][1] == round((_expected_center_pct(0) + _expected_center_pct(656)) / 2)
+    assert kfs[0][1] == _expected_center_pct(328)
     # The interior real keypoint (abs t=5 -> rel t=2.5) keeps its 50% center.
     assert (2.5, _expected_center_pct(656)) in kfs
 

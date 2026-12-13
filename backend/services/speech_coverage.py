@@ -143,6 +143,28 @@ def overlaps_voice(voice_regions: List[Interval],
 
 # ── Voice-activity map (Silero VAD via faster-whisper) ─────────────────────
 
+def local_vad_parameters(parameters: dict) -> dict:
+    """Adapt Silero options at the local engine boundary only.
+
+    faster-whisper 1.1.0 names the speech threshold onset and defaults
+    offset to a fixed 0.35 even if onset is lower. Keep hysteresis valid.
+    The remote API and newer engines still use threshold.
+    """
+    import inspect
+    try:
+        from faster_whisper.vad import VadOptions
+        keys = inspect.signature(VadOptions).parameters
+    except (ImportError, TypeError, ValueError):
+        return parameters
+    if "threshold" in parameters and "threshold" not in keys and "onset" in keys:
+        parameters = dict(parameters)
+        onset = parameters.pop("threshold")
+        parameters["onset"] = onset
+        if "offset" in keys:
+            parameters["offset"] = max(onset - 0.15, min(0.01, onset / 2))
+    return parameters
+
+
 def voice_activity_regions(audio_path: str,
                            threshold: float = 0.35,
                            min_speech_ms: int = 200,
@@ -171,10 +193,12 @@ def voice_activity_regions(audio_path: str,
     # VadOptions fields have shifted across faster-whisper versions — build it
     # defensively and fall back to defaults rather than lose the map.
     try:
-        opts = VadOptions(threshold=threshold,
-                          min_speech_duration_ms=min_speech_ms,
-                          min_silence_duration_ms=min_silence_ms,
-                          speech_pad_ms=speech_pad_ms)
+        opts = VadOptions(**local_vad_parameters({
+            "threshold": threshold,
+            "min_speech_duration_ms": min_speech_ms,
+            "min_silence_duration_ms": min_silence_ms,
+            "speech_pad_ms": speech_pad_ms,
+        }))
     except Exception:
         try:
             opts = VadOptions()

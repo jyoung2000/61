@@ -30,6 +30,7 @@ from backend.auth import (
     verify_api_key,
 )
 from backend.config import settings
+from backend.app.auth.deps import require_admin
 from backend.models import (
     ExportRequest,
     JobResult,
@@ -91,8 +92,8 @@ async def health():
     """Basic health check for agents to verify the service is running."""
     whisper_loaded = False
     try:
-        from backend.services.compat_stubs import _model
-        whisper_loaded = _model is not None
+        from backend.services.reframer_audio import AudioIntelligence
+        whisper_loaded = AudioIntelligence.gpu_residency_estimate()["loaded"]
     except (ImportError, AttributeError):
         pass
 
@@ -903,20 +904,17 @@ async def agent_websocket(ws: WebSocket, api_key: str = Query("")):
         unregister_sse_subscriber("__agent_ws__", queue)
 
 
-# ── API Key Management (no auth, for frontend) ────────────────────────
-
-@router.get("/auth/current-key", summary="Get API key for frontend settings display")
+# API key management is restricted to an authenticated administrator.
+@router.get("/auth/current-key", summary="Get API key for frontend settings display",
+            dependencies=[Depends(require_admin)])
 async def get_current_key_for_frontend():
-    """Return the current API key. Used by the frontend Settings page.
-
-    This endpoint does NOT require auth since the frontend needs to
-    display the key before the user knows it.
-    """
+    """Return the server-wide key to an admin in Settings."""
     key = get_or_create_api_key()
     return _ok({"key": key, "masked": mask_key(key)})
 
 
-@router.post("/auth/regenerate-key", summary="Regenerate API key from frontend")
+@router.post("/auth/regenerate-key", summary="Regenerate API key from frontend",
+             dependencies=[Depends(require_admin)])
 async def regenerate_key_frontend():
     """Regenerate the API key. Used by the frontend Settings page."""
     new_key = regenerate_api_key()

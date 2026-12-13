@@ -3803,7 +3803,7 @@ class ClipExtractor:
             # on_progress is still called serially (no interleaving).
             from concurrent.futures import ThreadPoolExecutor, as_completed
             _done = 0
-            logger.info("Clip export: %d clips, %d at a time (GPU encode)",
+            logger.info("Clip export: %d clips, %d at a time",
                         _n_final, _conc)
             with ThreadPoolExecutor(max_workers=_conc) as _ex:
                 _futs = {
@@ -3946,11 +3946,11 @@ def _export_clip(video_path: str, output_path: str,
     ``libx264 -preset fast -crf 18`` re-encoded every clip on the CPU
     (~45-135 s each × dozens of clips). Speedups, fastest first:
 
-      * ``CLIP_EXPORT_STREAM_COPY`` (opt-in): no re-encode at all — remux the
-        bytes (``-c copy``). Near-instant, but the cut snaps to the nearest
-        keyframe so a clip can begin a second or two early.
+      * ``CLIP_EXPORT_STREAM_COPY`` (default): no re-encode at all — remux the
+        bytes (``-c copy``). Near-instant, but the cut snaps to the previous
+        keyframe on players that ignore MP4 edit lists.
       * GPU encoder (NVENC/VAAPI/QSV, per the GPU toggle): frame-accurate and
-        ~5-10× faster than CPU libx264. This is the default.
+        used when available if copy is disabled or fails.
       * Fast CPU encode (``libx264 -preset veryfast``): the fallback.
 
     ``-ss``/``-to`` stay BEFORE ``-i`` for fast keyframe seek, so only the clip
@@ -3964,15 +3964,28 @@ def _export_clip(video_path: str, output_path: str,
             return True
     except OSError:
         pass
+    # Only publish completed clips. An interrupted FFmpeg run used to leave a
+    # nonempty MP4 which the resume check mistook for a successful export.
+    target = Path(output_path)
+    with tempfile.TemporaryDirectory(prefix=".clip-", dir=target.parent) as tmp:
+        partial = os.path.join(tmp, "preview.mp4")
+        if not _encode_preview(video_path, partial, start_s, end_s):
+            return False
+        os.replace(partial, target)
+        return True
+
+
+def _encode_preview(video_path: str, output_path: str, start_s: float, end_s: float) -> bool:
     try:
         from backend.config import settings
     except Exception:
         settings = None
     _crf = int(getattr(settings, "CLIP_EXPORT_CRF", 21) if settings else 21)
     _stream_copy = bool(getattr(settings, "CLIP_EXPORT_STREAM_COPY", False) if settings else False)
-    base = ['ffmpeg', '-y', '-ss', f"{start_s:.2f}", '-to', f"{end_s:.2f}",
-            '-i', video_path]
-    tail = ['-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', output_path]
+    threads = max(0, int(getattr(settings, 'FFMPEG_THREADS', 4)))
+    base = ['ffmpeg', '-nostdin', '-v', 'error', '-y', '-ss', f"{start_s:.2f}", '-to', f"{end_s:.2f}",
+            '-threads', str(threads), '-i', video_path]
+    tail = ['-threads:v', str(threads), '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', output_path]
 
     cmds: list[tuple[bool, list]] = []   # (is_gpu, argv)
     # Fastest (opt-in): stream-copy — no transcode, keyframe-approximate start.
@@ -3991,7 +4004,8 @@ def _export_clip(video_path: str, output_path: str,
             # the skip-after-failure logic doesn't disable the CPU path.
             _is_gpu = any(enc in str(a) for a in _vargs
                           for enc in ("nvenc", "vaapi", "qsv"))
-            cmds.append((_is_gpu, base + _vargs + tail))
+            if _is_gpu or "libx264" not in _vargs:
+                cmds.append((_is_gpu, base + _vargs + tail))
     except Exception:
         pass
     # Fallback (and the path when GPU detection is unavailable): fast CPU encode.
@@ -3999,8 +4013,7 @@ def _export_clip(video_path: str, output_path: str,
     # review clips.
     _cpu = base + ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', str(_crf),
                    '-pix_fmt', 'yuv420p'] + tail
-    if not cmds or cmds[-1][1] != _cpu:
-        cmds.append((False, _cpu))
+    cmds.append((False, _cpu))
 
     # Skip the GPU attempt outright if a previous clip in this batch already
     # proved it can't run (Ollama holding the GPU, or the card's NVENC is
@@ -4012,7 +4025,8 @@ def _export_clip(video_path: str, output_path: str,
         if is_gpu and _skip_gpu:
             continue
         try:
-            result = subprocess.run(cmd, capture_output=True, timeout=180)
+            result = subprocess.run(cmd, capture_output=True,
+                                    timeout=max(180, int((end_s - start_s) * 4)))
             if result.returncode == 0 and os.path.exists(output_path) \
                     and os.path.getsize(output_path) > 0:
                 # GPU failed here but CPU just worked. Count it; only latch to

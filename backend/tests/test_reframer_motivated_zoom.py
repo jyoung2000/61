@@ -132,7 +132,6 @@ def test_build_zoom_crop_filter_shape():
     crop = build_zoom_crop_filter(subj, zoom, src_w=1920, src_h=1080,
                                   crop_w0=608, crop_h0=1080, y_offset0=0)
     assert crop.startswith("crop=")
-    # Time-varying width/height (references t and the base dims), clamped x.
-    assert "floor((608)" in crop and "floor((1080)" in crop
-    assert "in_w-" in crop and "clip(" in crop
-    assert "max(1.0," in crop  # zoom never drops below 1.0 in this path
+    assert "scale=ceil(608*" in crop and "ceil(1080*" in crop
+    assert "eval=frame,crop=608:1080" in crop and "clip(" in crop
+    assert "1.150" in crop and "1.000" in crop

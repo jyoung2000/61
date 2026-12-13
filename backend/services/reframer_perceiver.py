@@ -2545,43 +2545,39 @@ class Perceiver:
         """Extract per-100ms RMS audio energy from the video's audio track.
         Used for audio-visual correlation — no external dependencies, just numpy."""
         log = get_logger()
+        import wave
+        from backend.services.reframer_audio import _extract_pass_audio, _shared_job_audio
+
+        owned = None
         try:
-            import tempfile, wave, struct
-            audio_path = tempfile.mktemp(suffix='.wav')
-            result = subprocess.run([
-                'ffmpeg', '-y', '-i', self.path,
-                '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le',
-                audio_path
-            ], capture_output=True, timeout=120)
-
-            if not os.path.exists(audio_path):
-                return
-
-            with wave.open(audio_path, 'rb') as wf:
-                n_frames = wf.getnframes()
-                sample_rate = wf.getframerate()
-                raw_data = wf.readframes(n_frames)
-
-            try:
-                os.remove(audio_path)
-            except Exception:
-                pass
-
-            # Convert to numpy float array
-            samples = np.frombuffer(raw_data, dtype=np.int16).astype(np.float32) / 32768.0
-
-            # Compute RMS per 100ms window
-            window_samples = int(sample_rate * 0.1)
-            for i in range(0, len(samples) - window_samples, window_samples):
-                time_ms = int(i / sample_rate * 1000)
-                chunk = samples[i:i + window_samples]
-                rms = float(np.sqrt(np.mean(chunk ** 2)))
-                r.audio_rms[time_ms] = rms
+            audio_path = _shared_job_audio(self.path, getattr(r, "duration_ms", 0))
+            if not audio_path:
+                owned = audio_path = _extract_pass_audio(self.path, "clipai_rms_")
+            # One minute at a time instead of two whole-track buffers.
+            with wave.open(audio_path, "rb") as wf:
+                window = wf.getframerate() // 10
+                index = 0
+                while raw := wf.readframes(window * 600):
+                    samples = np.frombuffer(raw, dtype="<i2")
+                    count = len(samples) // window
+                    if not count:
+                        break
+                    frames = samples[:count * window].reshape(count, window).astype(np.float32)
+                    values = np.sqrt(np.mean(frames * frames, axis=1)) / 32768.0
+                    for value in values:
+                        r.audio_rms[index * 100] = float(value)
+                        index += 1
 
             log.log_stage('PERCEIVE',
                 f'Audio RMS: {len(r.audio_rms)} windows extracted')
         except Exception as e:
             log.log_stage('PERCEIVE', f'Audio RMS extraction skipped: {str(e)[:80]}')
+        finally:
+            if owned:
+                try:
+                    os.remove(owned)
+                except OSError:
+                    pass
 
     def _correlate_audio_visual(self, r: PerceptionResult):
         """Identify speakers by correlating audio RMS with per-track mouth motion.

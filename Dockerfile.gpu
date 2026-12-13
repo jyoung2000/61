@@ -187,7 +187,7 @@ ENV NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
 ENV LD_LIBRARY_PATH=/usr/local/cuda/lib64:${LD_LIBRARY_PATH}
 # Auto-enable GPU acceleration at startup
 ENV GPU_ACCELERATION_ENABLED=true
-# Force pure-Python protobuf so MediaPipe 0.10.8 graph configs parse correctly
+# Force pure-Python protobuf so MediaPipe 0.10.21 graph configs parse correctly
 # with protobuf>=4 (required by torch/pyannote). The C++ implementation
 # rejects 3.x-format graph definitions under protobuf 4.x.
 ENV PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python
@@ -353,7 +353,7 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=private \
         sounddevice>=0.4.6 \
         absl-py>=1.0.0 && \
     # MediaPipe itself — skip deps to avoid protobuf<4 constraint
-    pip3 install --no-deps mediapipe==0.10.8 && \
+    pip3 install --no-deps mediapipe==0.10.21 && \
     # Verify MediaPipe can actually load (fail build early if broken)
     python3 -c "import mediapipe; print(f'MediaPipe {mediapipe.__version__} installed')" && \
     python3 -c "import mediapipe.python.solutions.face_mesh; print('FaceMesh available')" && \

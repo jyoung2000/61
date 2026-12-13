@@ -1,16 +1,13 @@
-"""Head-admin seeding.
-
-On every startup, ensure the ``Jadmin`` account exists with the
-hard-coded default password and admin role. The head-admin flag
-prevents accidental deletion or demotion even by another admin. The
-default password is only set on first creation — if the head admin
-later changes their password, the seeder will NOT overwrite it.
-"""
+"""Create the protected head administrator on first startup."""
 
 from __future__ import annotations
 
 import logging
+import os
+import secrets
+import tempfile
 
+from backend.app.auth import store
 from backend.app.auth.models import Role
 from backend.app.auth.store import (
     create_user,
@@ -21,7 +18,26 @@ from backend.app.auth.store import (
 logger = logging.getLogger(__name__)
 
 HEAD_ADMIN_USERNAME = "Jadmin"
-HEAD_ADMIN_PASSWORD = "Ilovesnoop5994!"
+
+
+def _initial_password() -> str:
+    supplied = os.environ.get("CLIPAI_ADMIN_PASSWORD")
+    if supplied:
+        return supplied
+    password = secrets.token_urlsafe(24)
+    path = store.initial_password_path()
+    # Publish a complete, owner-only file before creating the account. A
+    # failed write must never leave the operator with an unknown password.
+    fd, temp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(password + "\n")
+        os.replace(temp, path)
+    except BaseException:
+        os.unlink(temp)
+        raise
+    logger.info("First login password saved to %s. Change it after signing in.", path)
+    return password
 
 
 async def ensure_head_admin() -> None:
@@ -30,7 +46,7 @@ async def ensure_head_admin() -> None:
     if existing is None:
         await create_user(
             HEAD_ADMIN_USERNAME,
-            HEAD_ADMIN_PASSWORD,
+            _initial_password(),
             role=Role.ADMIN,
             head_admin=True,
         )

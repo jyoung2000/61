@@ -50,7 +50,8 @@ def get_or_create_api_key() -> str:
     env_key = os.getenv("CLIPAI_API_KEY", "").strip()
     if env_key:
         # Persist env key so it's available via the settings endpoint
-        _save_key_to_file(env_key)
+        if _load_key_from_file() != env_key:
+            _save_key_to_file(env_key)
         return env_key
 
     # Check persisted key
@@ -61,10 +62,7 @@ def get_or_create_api_key() -> str:
     # Generate new key
     new_key = f"clipai-{secrets.token_urlsafe(32)}"
     _save_key_to_file(new_key)
-    logger.info(
-        "\n%s\nClipAI API Key (save this): %s\n%s",
-        "=" * 60, new_key, "=" * 60,
-    )
+    logger.info("Generated the ClipAI API key in %s", _API_KEY_FILE)
     return new_key
 
 
@@ -99,6 +97,6 @@ async def verify_api_key(authorization: Optional[str] = Header(None)) -> str:
             detail="Invalid auth format. Use: Bearer <your-api-key>",
         )
     token = authorization.removeprefix("Bearer ").strip()
-    if token != get_or_create_api_key():
+    if not secrets.compare_digest(token.encode(), get_or_create_api_key().encode()):
         raise HTTPException(status_code=403, detail="Invalid API key")
     return token

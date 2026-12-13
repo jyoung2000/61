@@ -78,10 +78,9 @@ def test_zoom_filter_is_emitted_end_to_end():
             zoom_keyframes=zoom_kf,
         )
         assert vf and "crop=" in vf
-        # Signature of build_zoom_crop_filter: time-varying crop with a
-        # zoom-clamped, floored width — NOT a static integer crop.
-        assert "crop=floor(" in vf  # zoom expression, not static crop
-        assert "max(1.0," in vf
+        assert ":eval=frame," in vf
+        assert vf.count("crop=") == 2
+        assert "if(lt(t\\," in vf
     finally:
         settings.REFRAMER_MOTIVATED_ZOOM = prev
 
@@ -104,7 +103,7 @@ def test_all_unit_scale_is_plain_crop():
             zoom_keyframes=zoom_kf,
         )
         assert vf and "crop=" in vf
-        assert "crop=floor(" not in vf   # no zoom expression
+        assert ":eval=frame," not in vf   # no zoom expression
         assert "max(1.0," not in vf
     finally:
         settings.REFRAMER_MOTIVATED_ZOOM = prev
@@ -126,6 +125,6 @@ def test_zoom_ignored_when_flag_off():
         )
         # Flag off ⇒ _zoom_active guard is False ⇒ plain crop even though the
         # plan carries a scale.
-        assert vf and "crop=floor(" not in vf
+        assert vf and ":eval=frame," not in vf
     finally:
         settings.REFRAMER_MOTIVATED_ZOOM = prev

@@ -255,7 +255,10 @@ def test_auto_seo_per_clip_failure_is_isolated(monkeypatch):
     generated, failed, updated = asyncio.run(
         P._auto_generate_clip_seo("job-x", [], None))
     assert generated == 3 and failed == 1
-    assert updated[2]["seo_title"] == ""        # failed clip kept, un-SEO'd
+    # The deterministic title sweep must retain the failed clip and use
+    # its own caption, without replacing successful provider titles.
+    assert updated[2]["id"] == 2 and updated[2]["seo_title"] == "caption 2"
+    assert [updated[i]["seo_title"] for i in (0, 1, 3)] == ["ok"] * 3
 
 
 # ─────────────────────────────────────────────────────────────────────────────

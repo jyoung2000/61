@@ -181,6 +181,13 @@ def _en(text):
     return {"こんにちは": "Hello", "世界": "World"}.get(text, "line")
 
 
+@pytest.fixture(autouse=True)
+def _isolated_checkpoints(tmp_path, monkeypatch):
+    # Fixed fake job IDs must never resume a previous test run.
+    from backend.services import stage_checkpoints
+    monkeypatch.setattr(stage_checkpoints, "checkpoint_dir", lambda job: str(tmp_path / job))
+
+
 def _install_pipeline(monkeypatch, db, *, engine="nllb"):
     async def _bcast(job_id, message):
         return None
@@ -211,8 +218,8 @@ def test_pipeline_uses_whisper_native_for_ja_en_and_skips_nmt(monkeypatch):
 
     def _wn(video_path, source_lang, glossary=None, source_segments=None):
         assert video_path == "/v.mp4" and source_lang == "ja"
-        return [TranscriptSegment(text="EN one", start=0.0, end=1.0, speaker="Speaker 1"),
-                TranscriptSegment(text="EN two", start=1.0, end=2.0, speaker="Speaker 1")]
+        return [TranscriptSegment(text="EN one.", start=0.0, end=1.0, speaker="Speaker 1"),
+                TranscriptSegment(text="EN two.", start=1.0, end=2.0, speaker="Speaker 1")]
     monkeypatch.setattr(pipeline, "_whisper_native_translate_segments", _wn)
 
     job = SimpleNamespace(subtitle_language="en", language="ja", clips=[],
@@ -224,7 +231,7 @@ def test_pipeline_uses_whisper_native_for_ja_en_and_skips_nmt(monkeypatch):
 
     assert result["translated"] is True
     assert nmt_calls["n"] == 0  # Whisper-native handled it; NMT never called
-    assert result["target_transcript"][0]["text"] == "EN one"
+    assert [s["text"] for s in result["target_transcript"]] == ["EN one.", "EN two."]
     assert db.fields.get("translation_status") == "translated"
     assert any("translated_transcript" in c for c in db.update_calls)
 
@@ -381,6 +388,7 @@ def test_llm_translation_skips_post_edit(monkeypatch):
     db = _FakeDB({"subtitle_language": "en", "language": "ja", "clips": [], "summary": None})
     _install_pipeline(monkeypatch, db)
     monkeypatch.setattr(pipeline.settings, "AI_TRANSCRIPT_CORRECTION", True, raising=False)
+    monkeypatch.setattr(pipeline.settings, "TRANSLATION_POLISH_LLM_OUTPUT", False)
     monkeypatch.setattr(pipeline.settings, "TRANSLATION_PREFER_LLM", True, raising=False)
 
     class _Orch(SimpleNamespace):

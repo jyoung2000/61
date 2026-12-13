@@ -13,20 +13,9 @@ Covers:
 from __future__ import annotations
 
 import asyncio
-import os
-import sys
-import tempfile
 from pathlib import Path
 
 import pytest
-
-# Redirect the auth store to a throwaway directory before anything from
-# ``backend.app.auth`` is imported. The store resolves the dir at import
-# time; pointing it at a tmp path isolates tests from any real
-# ``/data/auth`` data.
-_TMP = Path(tempfile.mkdtemp(prefix="clipai_auth_test_"))
-os.environ["HOME"] = str(_TMP)
-os.environ.setdefault("CLIPAI_TEST_AUTH_DIR", str(_TMP / "auth"))
 
 from backend.app.auth import security   # noqa: E402
 from backend.app.auth import store as auth_store  # noqa: E402
@@ -34,11 +23,13 @@ from backend.app.auth.models import Role  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
-def _reset_store():
-    """Wipe users + sessions between tests."""
-    asyncio.run(auth_store._reset_for_tests())
-    yield
-    asyncio.run(auth_store._reset_for_tests())
+def _reset_store(monkeypatch, tmp_path):
+    """Isolate even when app imports happened before test collection."""
+    monkeypatch.delenv("CLIPAI_ADMIN_PASSWORD", raising=False)
+    monkeypatch.setattr(auth_store, "AUTH_DIR", str(tmp_path))
+    for name in ("USERS_PATH", "SESSIONS_PATH", "REMEMBER_TOKENS_PATH", "USER_SETTINGS_DIR"):
+        monkeypatch.setattr(auth_store, name, str(tmp_path / Path(getattr(auth_store, name)).name))
+    Path(auth_store.USER_SETTINGS_DIR).mkdir()
 
 
 # ── security helpers ─────────────────────────────────────────
@@ -64,7 +55,15 @@ def test_fingerprint_is_stable_same_ip_ua():
     assert a == b
 
 
-def test_fingerprint_changes_on_ip_change():
+def test_fingerprint_allows_roaming_by_default(monkeypatch):
+    monkeypatch.delenv("CLIPAI_BIND_SESSION_TO_IP", raising=False)
+    a = security.compute_fingerprint("192.168.1.10", "Mozilla/5.0")
+    b = security.compute_fingerprint("10.0.0.1", "Mozilla/5.0")
+    assert a == b
+
+
+def test_fingerprint_changes_on_ip_change(monkeypatch):
+    monkeypatch.setenv("CLIPAI_BIND_SESSION_TO_IP", "true")
     a = security.compute_fingerprint("192.168.1.10", "Mozilla/5.0")
     b = security.compute_fingerprint("10.0.0.1", "Mozilla/5.0")
     assert a != b
@@ -76,7 +75,8 @@ def test_fingerprint_changes_on_ua_change():
     assert a != b
 
 
-def test_fingerprint_normalizes_xff_and_ipv6():
+def test_fingerprint_normalizes_xff_and_ipv6(monkeypatch):
+    monkeypatch.setenv("CLIPAI_BIND_SESSION_TO_IP", "true")
     a = security.compute_fingerprint(
         "2001:db8:85a3::8a2e:370:7334", "Safari",
     )
@@ -159,7 +159,6 @@ def test_delete_sessions_for_user_when_deleted():
 
 def test_seed_head_admin_is_idempotent():
     from backend.app.auth.seed import (
-        HEAD_ADMIN_PASSWORD,
         HEAD_ADMIN_USERNAME,
         ensure_head_admin,
     )
@@ -171,7 +170,7 @@ def test_seed_head_admin_is_idempotent():
         assert u1.head_admin is True
         assert u1.role == Role.ADMIN
         assert security.verify_password(
-            HEAD_ADMIN_PASSWORD, u1.salt, u1.password_hash,
+            auth_store.initial_password_path().read_text().strip(), u1.salt, u1.password_hash,
         )
 
         # Second call: user still exists and keeps the same hash.
@@ -179,6 +178,23 @@ def test_seed_head_admin_is_idempotent():
         u2 = await auth_store.get_user_by_username(HEAD_ADMIN_USERNAME)
         assert u2.id == u1.id
         assert u2.password_hash == u1.password_hash
+        await auth_store.change_password(u1.id, "updated-password")
+        await ensure_head_admin()
+        assert not auth_store.initial_password_path().exists()
+        current = await auth_store.get_user_by_username(HEAD_ADMIN_USERNAME)
+        assert security.verify_password("updated-password", current.salt, current.password_hash)
+    asyncio.run(run())
+
+
+def test_seed_head_admin_respects_supplied_secret(monkeypatch):
+    from backend.app.auth.seed import HEAD_ADMIN_USERNAME, ensure_head_admin
+
+    monkeypatch.setenv("CLIPAI_ADMIN_PASSWORD", "first-login-fixture")
+    async def run():
+        await ensure_head_admin()
+        assert not auth_store.initial_password_path().exists()
+        user = await auth_store.get_user_by_username(HEAD_ADMIN_USERNAME)
+        assert security.verify_password("first-login-fixture", user.salt, user.password_hash)
     asyncio.run(run())
 
 
@@ -276,16 +292,17 @@ def test_login_rejects_wrong_password(client):
     assert r.json()["detail"] == "invalid credentials"
 
 
-def test_new_ip_rotates_session(client):
+def test_new_ip_rotates_session(client, monkeypatch):
     """Requests from a different IP with the same cookie must 401 and
     clear the cookie so the browser is forced to re-login."""
+    monkeypatch.setenv("CLIPAI_BIND_SESSION_TO_IP", "true")
     async def _seed():
         await auth_store.create_user("alice", "supersecret")
     asyncio.run(_seed())
 
     r = client.post(
         "/api/auth/login",
-        json={"username": "alice", "password": "supersecret"},
+        json={"username": "alice", "password": "supersecret", "remember": False},
         headers={"x-forwarded-for": "1.1.1.1", "user-agent": "BrowserA/1.0"},
     )
     assert r.status_code == 200

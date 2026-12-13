@@ -1199,7 +1199,7 @@ async def test_pipeline(request: Request):
 
             # ══════════════════════════════════════════════════════════
             # Phase: Whisper transcription test
-            # Real pipeline: transcribe_audio_subprocess()
+            # Exercise the current local Whisper engine on a generated tone.
             # ══════════════════════════════════════════════════════════
             whisper_ok = True
             if include_whisper and test_audio and os.path.isfile(test_audio):
@@ -1218,23 +1218,19 @@ async def test_pipeline(request: Request):
                     "large-v3": 3500, "large-v3-turbo": 3200,
                     "large-v2": 3500, "large": 3500,
                 }
-                whisper_vram_mb = _WHISPER_VRAM_MB.get(model_name, 1000) if whisper_device == "cuda" else 0
-
                 t0 = time.time()
                 try:
-                    from backend.services.compat_stubs import transcribe_audio_subprocess
-                    segments = await asyncio.wait_for(
-                        transcribe_audio_subprocess(
-                            test_audio, language="", task="transcribe",
-                            initial_prompt="", audio_duration=10.0,
-                        ),
-                        timeout=180,
-                    )
+                    from backend.scripts.whisper_probe import probe
+                    decoded = await asyncio.wait_for(probe(test_audio, "transcribe"), timeout=180)
+                    segments = decoded["texts"]
+                    whisper_device = decoded["device"]
+                    model_name = decoded["model"]
+                    whisper_vram_mb = _WHISPER_VRAM_MB.get(model_name, 1000) if whisper_device == "cuda" else 0
                     elapsed_ms = int((time.time() - t0) * 1000)
                     yield _sse_event("phase_result", {
                         "phase": "whisper_transcribe", "status": "pass",
                         "message": (
-                            f"Transcription OK — {len(segments)} segment{'s' if len(segments) != 1 else ''} "
+                            f"Transcription decoder ran on test tones — {len(segments)} segment{'s' if len(segments) != 1 else ''} "
                             f"in {elapsed_ms}ms ({model_name}, beam={beam_size}, {whisper_device})"
                         ),
                         "segments": len(segments), "elapsed_ms": elapsed_ms,
@@ -1263,16 +1259,11 @@ async def test_pipeline(request: Request):
                     yield _phase("whisper_translate", f"Whisper translation — ja→en ({model_name})...")
                     t0 = time.time()
                     try:
-                        segments_tr = await asyncio.wait_for(
-                            transcribe_audio_subprocess(
-                                test_audio, language="ja", task="translate",
-                                initial_prompt="", audio_duration=10.0,
-                            ),
-                            timeout=120,
-                        )
+                        translation = await asyncio.wait_for(probe(test_audio, "translate"), timeout=120)
+                        segments_tr = translation["texts"]
                         elapsed_ms = int((time.time() - t0) * 1000)
                         has_echo = any(
-                            any(p in (getattr(s, "text", "") or "").lower() for p in [
+                            any(p in s.lower() for p in [
                                 "japanese conversation", "translated to natural english",
                             ])
                             for s in segments_tr
@@ -1285,7 +1276,7 @@ async def test_pipeline(request: Request):
                         else:
                             yield _sse_event("phase_result", {
                                 "phase": "whisper_translate", "status": "pass",
-                                "message": f"Translation OK — {len(segments_tr)} segments in {elapsed_ms}ms (ja→en, no echo)",
+                                "message": f"Translation decoder ran on test tones — {len(segments_tr)} segments in {elapsed_ms}ms (ja→en, no echo)",
                                 "gpu_status": f"gpu (~{whisper_vram_mb}MB VRAM)" if whisper_device == "cuda" else "cpu",
                             })
                     except Exception as e:

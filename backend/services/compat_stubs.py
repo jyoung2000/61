@@ -196,29 +196,24 @@ def _get_gpu_vram_mb() -> float:
 
 
 def whisper_device_info() -> dict:
+    from backend.services.reframer_audio import AudioIntelligence
+    state = AudioIntelligence.gpu_residency_estimate()
     avail, count, name, _ = _detect_cuda_available()
+    device, _, compute = state["device"].partition("_")
     return {
         "cuda_available": avail,
         "gpu_count": count,
-        "gpu_name": name,
-        "model_loaded": _model is not None,
+        "gpu_name": name if device == "cuda" else "",
+        "model_loaded": state["loaded"],
+        "device": device or "idle",
+        "compute_type": compute or "unknown",
+        "device_index": 0,
     }
 
 
-def is_whisper_model_cached(model_name: str = "small") -> bool:
-    return True  # the engine loads Whisper on demand inside AudioIntelligence
-
-
-def ensure_whisper_model_downloaded(model_name: str = "small"):
-    return None
-
-
-def preload_model(*args, **kwargs):
-    return None
-
-
 def reload_model(*args, **kwargs):
-    return None
+    from backend.services.reframer_audio import AudioIntelligence
+    AudioIntelligence.invalidate_cache("settings changed")
 
 
 def reload_diarization(*args, **kwargs):
@@ -278,19 +273,6 @@ async def transcribe_audio(audio_path, *args, **kwargs):
     raise NotImplementedError(
         "Legacy transcribe_audio removed — transcription now runs inside "
         "reframer_audio.AudioIntelligence via the Perceiver."
-    )
-
-
-async def transcribe_audio_subprocess(audio_path, *args, **kwargs):
-    raise NotImplementedError(
-        "Legacy transcribe_audio_subprocess removed — see reframer_audio."
-    )
-
-
-def retranscribe_job(*args, **kwargs):
-    raise NotImplementedError(
-        "Standalone retranscription was retired with the engine swap; "
-        "re-run analysis to regenerate the transcript."
     )
 
 
@@ -695,7 +677,3 @@ def correct_transcript(segments, *args, **kwargs):
 
 def _adaptive_batch_size(*args, **kwargs) -> int:
     return 8
-
-
-def _locate_audio_path(*args, **kwargs):
-    return None

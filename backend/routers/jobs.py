@@ -14,7 +14,7 @@ from backend.app.auth.deps import get_current_user
 from backend.app.auth.models import Role, User
 from backend.models import FrameData, JobStatus, SceneDescription, TranscriptSegment, WordTimestamp
 from backend.services.pipeline import run_analysis, request_cancel, is_cancel_requested
-from backend.services.compat_stubs import retranscribe_job
+from backend.services.retranscription import locate_audio_path, retranscribe_job
 from backend.services.srt_generator import generate_srt
 
 logger = logging.getLogger(__name__)
@@ -66,6 +66,15 @@ def _resolve_transcript_rows(job, target):
     return (job.translated_transcript if use_translated else job.transcript), use_translated
 
 
+def _clean_job_translation(job):
+    """Keep source-backed refrains when serving the saved track."""
+    from backend.services.transcript_dedup import recurring_dialogue_starts
+    from backend.services.transcript_sanitize import sanitize_translated_transcript
+    return sanitize_translated_transcript(
+        job.translated_transcript, getattr(job, "subtitle_language", "") or "en",
+        protected_starts=recurring_dialogue_starts(getattr(job, "transcript", None) or []))
+
+
 async def _clean_translated_rows(job):
     """The translated track SANITIZED (drop source-script + dedup) — the same
     clean cues the ``/transcripts`` panel serves.
@@ -86,9 +95,7 @@ async def _clean_translated_rows(job):
     if not tt:
         return tt
     try:
-        from backend.services.transcript_sanitize import sanitize_translated_transcript
-        lang = getattr(job, "subtitle_language", "") or "en"
-        clean, _ = await asyncio.to_thread(sanitize_translated_transcript, tt, lang)
+        clean, _ = await asyncio.to_thread(_clean_job_translation, job)
         return clean
     except Exception:
         return tt
@@ -212,15 +219,12 @@ async def get_transcripts(job_id: str, user: User = Depends(get_current_user)):
     _tt = getattr(job, "translated_transcript", []) or []
     if _tt:
         try:
-            from backend.services.transcript_sanitize import sanitize_translated_transcript
             # Sanitize OFF the event loop — on a transcript bloated by a corrupted
             # run (tens of thousands of cues) the sort + per-char CJK scan is heavy
             # enough to stall the loop on every poll ("Connection lost" + the
             # transcript "loading forever"). Sanitize is DROP + DEDUP + SORT only —
             # it is idempotent, so re-running it on read converges immediately.
-            _clean, _changed = await asyncio.to_thread(
-                sanitize_translated_transcript,
-                _tt, getattr(job, "subtitle_language", "") or "en")
+            _clean, _changed = await asyncio.to_thread(_clean_job_translation, job)
             if _changed:
                 # Serve the cleaned/sorted track for DISPLAY ONLY — NEVER persist
                 # it on read, and do not mutate the shared in-memory job either.
@@ -262,7 +266,7 @@ async def get_transcripts(job_id: str, user: User = Depends(get_current_user)):
 
     return {
         "job_id": job_id,
-        "status": str(getattr(job, "status", "") or ""),
+        "status": getattr(job, "status", "") or "",
         "translation_status": getattr(job, "translation_status", None),
         "subtitle_language": getattr(job, "subtitle_language", "") or "",
         "language": getattr(job, "language", "") or "",
@@ -304,7 +308,7 @@ def _get_retranscribe_lock(job_id: str) -> asyncio.Lock:
     return lock
 
 
-async def _run_retranscribe_in_background(job_id: str) -> None:
+async def _run_retranscribe_in_background(job_id: str, previous_status=JobStatus.COMPLETE) -> None:
     """Background worker for ``POST /jobs/{job_id}/retranscribe``.
 
     Whisper on full-length audio routinely takes minutes. Holding the
@@ -328,36 +332,12 @@ async def _run_retranscribe_in_background(job_id: str) -> None:
                 int(summary.get("segments_after", 0) or 0),
                 summary.get("task", ""),
             )
-        except FileNotFoundError as e:
-            logger.warning("[%s] Retranscribe aborted: %s", job_id, e)
-            try:
-                await database.update_job_status(
-                    job_id,
-                    status=JobStatus.COMPLETE,
-                    progress_message=f"Retranscribe aborted: {e}",
-                )
-            except Exception:
-                pass
-        except ValueError as e:
-            logger.warning("[%s] Retranscribe rejected: %s", job_id, e)
-            try:
-                await database.update_job_status(
-                    job_id,
-                    status=JobStatus.COMPLETE,
-                    progress_message=f"Retranscribe rejected: {e}",
-                )
-            except Exception:
-                pass
-        except Exception as e:
-            logger.exception("[%s] Retranscribe crashed", job_id)
-            try:
-                await database.update_job_status(
-                    job_id,
-                    status=JobStatus.COMPLETE,
-                    progress_message=f"Retranscribe failed: {e}",
-                )
-            except Exception:
-                pass
+        except Exception as exc:
+            logger.exception("[%s] Retranscription failed", job_id)
+            await database.update_job_status(
+                job_id, status=previous_status,
+                progress_message=f"Retranscribe failed: {str(exc)[:240]}",
+            )
         finally:
             # Drop our handle so the next request isn't rejected as
             # "already running" once this task is done.
@@ -372,9 +352,8 @@ async def retranscribe_job_endpoint(
     """Kick off a background re-run of Whisper on the job's full audio.
 
     Uses the language + subtitle-language (translate target) the user
-    selected when uploading. If the user chose English subtitles for a
-    non-English audio track, Whisper runs in native ``translate`` mode
-    — the same logic the initial pipeline uses for the first pass.
+    selected when uploading. The shared translator chooses an editorial
+    model, native Whisper ``translate`` mode or offline NMT.
 
     Returns ``202 Accepted`` immediately. Progress is exposed via the
     same ``GET /jobs/{job_id}`` polling and ``/ws/jobs/{job_id}``
@@ -393,7 +372,7 @@ async def retranscribe_job_endpoint(
     """
     job = await _require_job_access(job_id, user)
 
-    if job.status in (JobStatus.QUEUED, JobStatus.PROCESSING, JobStatus.TRANSCRIBING):
+    if job.status not in (JobStatus.COMPLETE, JobStatus.FAILED, JobStatus.CANCELLED):
         raise HTTPException(
             status_code=409,
             detail=(
@@ -414,34 +393,30 @@ async def retranscribe_job_endpoint(
     # 404 to the user synchronously instead of swallowing it into the
     # background task. This avoids a "click does nothing" experience on
     # jobs whose work dir has been pruned.
-    from backend.services.compat_stubs import _locate_audio_path
-
-    if _locate_audio_path(job) is None:
+    if locate_audio_path(job) is None:
         raise HTTPException(
             status_code=404,
             detail=(
-                "audio.wav not found for this job. The source audio was "
+                "Audio and source video are missing. The media was "
                 "likely purged — run the full analysis again."
             ),
         )
 
-    # Mark the job as transcribing immediately so the UI button stays
-    # disabled and the polling status reflects the new phase before the
-    # first Whisper second has even elapsed.
-    try:
+    # Reserve this job before awaiting the status write. Concurrent requests
+    # can both pass the first access check while the job still looks complete.
+    lock = _get_retranscribe_lock(job_id)
+    if lock.locked():
+        raise HTTPException(status_code=409, detail="Retranscription already running")
+    async with lock:
+        previous_status = job.status
         await database.update_job_status(
-            job_id,
-            status=JobStatus.TRANSCRIBING,
+            job_id, status=JobStatus.TRANSCRIBING,
             progress_message="Retranscribe queued — Whisper warming up…",
         )
-    except Exception:
-        logger.exception("[%s] Failed to mark job as transcribing", job_id)
-
-    task = asyncio.create_task(
-        _run_retranscribe_in_background(job_id),
-        name=f"retranscribe:{job_id}",
-    )
-    _retranscribe_tasks[job_id] = task
+        _retranscribe_tasks[job_id] = asyncio.create_task(
+            _run_retranscribe_in_background(job_id, previous_status),
+            name=f"retranscribe:{job_id}",
+        )
 
     return {
         "status": "accepted",

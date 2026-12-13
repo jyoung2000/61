@@ -515,6 +515,7 @@ function CompanionQualityCard({ showToast }) {
 }
 
 export default function Settings() {
+  const { isAdmin, user, apiFetch } = useAuth();
   const { isMobile } = useResponsive();
   const [searchParams, setSearchParams] = useSearchParams();
   const [settingsTab, setSettingsTab] = useState(() => {
@@ -940,7 +941,7 @@ export default function Settings() {
 
   // Load API key when API Access tab is selected
   useEffect(() => {
-    if (settingsTab === 6 && !apiKey) {
+    if (settingsTab === 6 && isAdmin && !apiKey) {
       setApiKeyLoading(true);
       fetch('/api/v1/auth/current-key')
         .then((r) => r.json())
@@ -953,7 +954,7 @@ export default function Settings() {
         .catch(() => showToast('Failed to load API key', 'error'))
         .finally(() => setApiKeyLoading(false));
     }
-  }, [settingsTab]);
+  }, [settingsTab, isAdmin]);
 
   const handleRegenerateApiKey = async () => {
     if (!confirm('Regenerate API key? The current key will be permanently invalidated.')) return;
@@ -1777,8 +1778,6 @@ export default function Settings() {
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
   };
-
-  const { isAdmin, user, apiFetch } = useAuth();
 
   // Track which keys (if any) the signed-in user has saved per-user.
   // Used purely for UI hints: a "saved" badge next to API key fields,
@@ -4392,7 +4391,10 @@ export default function Settings() {
       {settingsTab === 5 && <CostTracker />}
 
       {/* ═══════ Tab 6: API Access ═══════ */}
-      {settingsTab === 6 && (
+      {settingsTab === 6 && !isAdmin && (
+        <p role="status">Only administrators can manage the server API key.</p>
+      )}
+      {settingsTab === 6 && isAdmin && (
         <div style={{ maxWidth: isMobile ? '100%' : 640 }}>
 
           {/* API Key Section */}
@@ -4460,7 +4462,7 @@ export default function Settings() {
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               {[
                 { label: 'REST API', value: `${window.location.origin}/api/v1` },
-                { label: 'MCP Server', value: `${window.location.origin}/mcp` },
+                { label: 'MCP Server', value: `${window.location.origin}/mcp/` },
                 { label: 'Health Check', value: `${window.location.origin}/api/v1/health` },
                 { label: 'Agent Skill', value: `${window.location.origin}/api/v1/skill` },
               ].map(({ label, value }) => (
@@ -4578,6 +4580,7 @@ print(resp.json())`.trim()}</pre>
             {/* MCP Config Example */}
             <div>
               <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 4 }}>MCP Client Config</div>
+              <p style={{ fontSize: 12 }}>Replace &lt;your-key&gt; with the ClipAI API key from your administrator.</p>
               <div style={{
                 position: 'relative', background: 'var(--bg-panel)',
                 border: '1px solid var(--border)', borderRadius: 'var(--radius-sm)',
@@ -4590,13 +4593,14 @@ print(resp.json())`.trim()}</pre>
   "mcpServers": {
     "clipai": {
       "type": "streamable-http",
-      "url": "${window.location.origin}/mcp"
+      "url": "${window.location.origin}/mcp/",
+      "headers": { "Authorization": "Bearer <your-key>" }
     }
   }
 }`.trim()}</pre>
                 <button
                   onClick={() => {
-                    navigator.clipboard.writeText(JSON.stringify({ mcpServers: { clipai: { type: 'streamable-http', url: `${window.location.origin}/mcp` } } }, null, 2));
+                    navigator.clipboard.writeText(JSON.stringify({ mcpServers: { clipai: { type: 'streamable-http', url: `${window.location.origin}/mcp/`, headers: { Authorization: 'Bearer <your-key>' } } } }, null, 2));
                     showToast('Copied', 'success');
                   }}
                   style={{

@@ -30,7 +30,7 @@ os.environ["HOME"] = str(_TMP)
 # ── stubs so the target modules import without GPU/provider deps ──
 import importlib.machinery  # noqa: E402
 for _name in ("cv2", "numpy"):
-    if _name not in sys.modules:
+    if _name not in sys.modules and importlib.util.find_spec(_name) is None:
         _stub = types.ModuleType(_name)
         # A valid __spec__ so importlib.util.find_spec(_name) (used by some
         # libraries' availability probes) doesn't raise on the bare stub.
@@ -495,12 +495,18 @@ def test_music_suppression_drops_lyrics_keeps_dialogue_and_markers():
         {"text": "半分だけ", "start": 90.0, "end": 110.0},          # 30% in music → keep
     ]
     kept, suppressed = aa.suppress_speech_in_music_spans(
-        transcript, music_spans, min_overlap_frac=0.6)
+        transcript, music_spans, min_overlap_frac=0.6, vocalizations_only=False)
     kt = [s["text"] for s in kept]
     assert len(suppressed) == 3
     assert "[♪ music ♪]" in kt
     assert "本編前のセリフ" in kt and "作戦を開始する" in kt and "半分だけ" in kt
     assert all(s["text"] in ("ああああああ", "そらをかけるよ", "ラララ") for s in suppressed)
+
+
+def test_music_suppression_default_preserves_dialogue_under_music():
+    words = {"text": "作戦を開始する", "start": 1, "end": 2}
+    song = {"text": "ああああああ", "start": 3, "end": 4}
+    assert aa.suppress_speech_in_music_spans([words, song], [(0, 5)]) == ([words], [song])
 
 
 def test_music_suppression_noops_without_spans():

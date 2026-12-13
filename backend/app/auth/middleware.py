@@ -27,7 +27,7 @@ import re
 import time
 from typing import Iterable
 
-from fastapi import Response
+from fastapi import HTTPException, Response
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -72,6 +72,7 @@ _PUBLIC_EXACT = {
     "/api/auth/bootstrap",
     "/health",
     "/healthz",
+    "/api/health",
     # GPU Companion self-update: the Companion is a non-browser LAN peer with no
     # session cookie, so it 401'd on the installer manifest ("answered HTTP 401
     # Unauthorized for the installer manifest") and its Update button never
@@ -147,6 +148,18 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
+        # The mounted tool server can access every job. It must use the same
+        # bearer key as the automation API, never the public SPA fallback.
+        authorization = request.headers.get("authorization")
+        if (path == "/mcp" or path.startswith("/mcp/")
+                or (path.startswith("/api/v1/") and authorization
+                    and path not in ("/api/v1/auth/current-key", "/api/v1/auth/regenerate-key"))):
+            from backend.auth import verify_api_key
+            try:
+                await verify_api_key(authorization)
+            except HTTPException as exc:
+                return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+            return await call_next(request)
         if _is_public_path(path):
             return await call_next(request)
 

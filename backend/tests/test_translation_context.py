@@ -317,14 +317,16 @@ def test_batch_prompts_carry_marks_context_and_tail(monkeypatch):
     assert len(batch_prompts) >= 2
     b0, b1 = batch_prompts[0], batch_prompts[1]
 
-    # item 5: the low-confidence line is marked, the rule ships only then,
+    # item 5: the low-confidence line is marked, the rule is stable,
     # and the model's echoed marker is stripped from the final output
     assert "3. [UNRELIABLE ASR] セリフ2です" in b0
     assert "unreliable speech recognition" in b0
     assert not any("[UNRELIABLE ASR]" in (s.text or "") for s in out)
     assert out[2].text == "EN2"
-    # batch 1 has no low-confidence line → no mark, no rule
-    assert "[UNRELIABLE ASR]" not in b1
+    # The rule is cacheable. Only the numbered lines carry conditional marks.
+    assert "[UNRELIABLE ASR]" not in b1.split("Lines:\n", 1)[1]
+    assert b0.split("Batch context:")[0] == b1.split("Batch context:")[0]
+    assert "exactly 6 " in b0 and "exactly 4 " in b1
 
     # item 6: 4-before / 2-after windows around each batch
     assert "(after) セリフ6です" in b0 and "(after) セリフ7です" in b0

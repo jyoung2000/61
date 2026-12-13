@@ -1045,14 +1045,15 @@ async def extract_audio(
         denoise_max_min = float(getattr(
             settings, "WHISPER_PRECONDITION_DENOISE_MAX_MIN", 0) or 0)
         af_chain = build_precondition_filters(
-            True, video_duration, denoise_max_min)
+            True, video_duration, denoise_max_min,
+            getattr(settings, "WHISPER_PRECONDITION_NORMALIZER", "loudnorm"))
         if af_chain:
             cmd.extend(["-af", af_chain])
         if "afftdn" not in (af_chain or "") and video_duration:
             logger.info(
                 "Long audio (%.1f min > %.0f min cap): skipping the afftdn FFT "
                 "denoise to avoid a CPU-bound preconditioning stall — keeping "
-                "highpass + loudnorm (most of the coverage benefit)",
+                "highpass and configured normalization",
                 video_duration / 60.0, denoise_max_min,
             )
     # ATOMIC write: ffmpeg writes to a ``.part.wav`` sibling and the final

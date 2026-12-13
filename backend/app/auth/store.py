@@ -189,6 +189,10 @@ async def update_user(user_id: str, *, role: Optional[Role] = None,
     return updated
 
 
+def initial_password_path() -> Path:
+    return Path(AUTH_DIR) / "initial-admin-password.txt"
+
+
 async def change_password(user_id: str, new_password: str) -> None:
     async with _users_lock:
         data = await _read_json(USERS_PATH, {"users": []})
@@ -198,6 +202,11 @@ async def change_password(user_id: str, new_password: str) -> None:
                 u["salt"] = salt
                 u["password_hash"] = hash_password(new_password, salt)
                 await _atomic_write_json(USERS_PATH, data)
+                if u.get("head_admin"):
+                    try:
+                        initial_password_path().unlink(missing_ok=True)
+                    except OSError:
+                        logger.warning("Could not remove obsolete first login file")
                 return
         raise KeyError(user_id)
 

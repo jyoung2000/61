@@ -6388,7 +6388,7 @@ async def gpu_qa_validation():
     cuda_device_count = 0
     try:
         from backend.services.compat_stubs import _detect_cuda_available
-        cuda_available, cuda_device_count, _ = _detect_cuda_available()
+        cuda_available, cuda_device_count, _, _ = _detect_cuda_available()
     except Exception:
         pass
 
@@ -6411,11 +6411,18 @@ async def gpu_qa_validation():
             )
 
     # ── 4. Whisper Model GPU Status ──
-    whisper_dev = whisper_device_info.get("device", "cpu")
-    whisper_idx = whisper_device_info.get("device_index", 0)
-    whisper_compute = whisper_device_info.get("compute_type", "int8")
+    whisper_info = await asyncio.to_thread(whisper_device_info)
+    whisper_dev = whisper_info.get("device", "cpu")
+    whisper_idx = whisper_info.get("device_index", 0)
+    whisper_compute = whisper_info.get("compute_type", "int8")
 
-    if whisper_dev == "cuda":
+    if whisper_dev in ("remote", "idle") or not whisper_info.get("model_loaded"):
+        checks.append({
+            "name": "Whisper runtime",
+            "status": "pass",
+            "detail": "Remote Whisper" if whisper_dev == "remote" else "Loads on first use",
+        })
+    elif whisper_dev == "cuda":
         checks.append({
             "name": "Whisper using GPU",
             "status": "pass",
@@ -6624,7 +6631,7 @@ async def gpu_qa_validation():
             "device": whisper_dev,
             "compute_type": whisper_compute,
             "device_index": whisper_idx,
-            "gpu_name": whisper_device_info.get("gpu_name", ""),
+            "gpu_name": whisper_info.get("gpu_name", ""),
         },
         "ffmpeg": {
             "vendor": gpu_vendor,

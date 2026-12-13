@@ -1441,7 +1441,7 @@ def collapse_song_choruses(segments, target_lang: str = "en"):
         return _as_rows(segments), False
 
 
-def sanitize_translated_transcript(segments, target_lang: str = "en"):
+def sanitize_translated_transcript(segments, target_lang: str = "en", *, protected_starts=None):
     """Return ``(cleaned_rows, changed)``.
 
     ``cleaned_rows`` are plain dicts. ``changed`` is True when anything was
@@ -1485,7 +1485,8 @@ def sanitize_translated_transcript(segments, target_lang: str = "en"):
                 continue
             if drop_source_script and not _is_marker(text) and _cjk_ratio(text) > 0.30:
                 continue  # source-language relapse — not part of a translation
-            if not _is_marker(text):
+            if not _is_marker(text) and not (
+                    protected_starts and _get(seg, "start") in protected_starts):
                 key = " ".join(text.lower().split())
                 # A substantial line repeated many times over is a Whisper
                 # hallucination loop — drop every copy, not just the excess.
@@ -1723,7 +1724,7 @@ _ECHO_SURFACE_FLOOR = 0.45
 def suppress_echo_cues(rows: list, window_s: float = 12.0,
                        ratio: float = 0.66,
                        tail_window_s: float = 120.0,
-                       tail_s: float = 150.0) -> tuple[list, list]:
+                       tail_s: float = 150.0, *, protected_starts=None) -> tuple[list, list]:
     """Drop cues that re-say a nearby cue's content in different words.
 
     Independent decodes of the same audio (the main pass, the second listen,
@@ -1786,9 +1787,13 @@ def suppress_echo_cues(rows: list, window_s: float = 12.0,
             si = float(_g(rows[i], "start", 0.0) or 0.0)
         except (TypeError, ValueError):
             continue
+        if protected_starts and si in protected_starts:
+            continue
         win = max(window_s, tail_window_s) if si >= tail_from else window_s
         for j in range(i + 1, n):
             if j in drop or len(norm[j]) < _ECHO_MIN_CHARS:
+                continue
+            if protected_starts and _g(rows[j], "start") in protected_starts:
                 continue
             tj = (_g(rows[j], "text", "") or "").strip()
             if not tj or tj.startswith("["):

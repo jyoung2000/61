@@ -24,6 +24,12 @@ import pytest
 from backend.services import pipeline_checkpoint as pc
 
 
+@pytest.fixture(autouse=True)
+def _isolated_shared_cache(monkeypatch, tmp_path):
+    # Tests reuse source IDs. Never write to or resume the machine's shared cache.
+    monkeypatch.setattr(pc, "_SHARED_CACHE_ROOT", str(tmp_path / "shared"))
+
+
 # ── Pure helpers (no cv2) ────────────────────────────────────────────
 
 

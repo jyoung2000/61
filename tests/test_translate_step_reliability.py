@@ -107,6 +107,12 @@ def _fake_orchestrator():
 # ── _background_post_processing: success ─────────────────────────────
 
 
+@pytest.fixture(autouse=True)
+def _isolated_stages(tmp_path, monkeypatch):
+    from backend.services import stage_checkpoints
+    monkeypatch.setattr(stage_checkpoints, "checkpoint_dir", lambda job: str(tmp_path / job))
+
+
 def test_translation_success_sets_status_and_no_complete_pin(monkeypatch):
     db = _FakeDB({"subtitle_language": "en", "language": "ja", "clips": [], "summary": None})
     broadcasts = _install_common(monkeypatch, db)
@@ -134,7 +140,8 @@ def test_translation_success_sets_status_and_no_complete_pin(monkeypatch):
 
     assert result["will_translate"] is True
     assert result["translated"] is True
-    assert result["target_transcript"] and result["target_transcript"][0]["text"] == "Hello"
+    # Adjacent fragments can be combined by subtitle readability cleanup.
+    assert " ".join(s["text"] for s in result["target_transcript"]) == "Hello World"
     assert result["seo_transcript"] == result["target_transcript"]
     # The source transcript is preserved (untouched) for the `transcript` field.
     assert result["source_transcript"][0]["text"] == "こんにちは"
@@ -225,11 +232,11 @@ def test_followups_refresh_only_when_translated(monkeypatch):
 
     async def _fake_refresh(job_id, translated, fallback_clips=None):
         refresh_calls.append(list(translated))
-        return len(translated)
+        return len(translated), fallback_clips
 
-    async def _fake_seo(job_id, transcript, orchestrator, fallback_clips=None):
+    async def _fake_seo(job_id, transcript, orchestrator, fallback_clips=None, output_language=""):
         seo_calls.append(list(transcript))
-        return (len(transcript), 0)
+        return (len(transcript), 0, fallback_clips)
 
     async def _bcast(job_id, message):
         pass

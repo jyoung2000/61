@@ -199,6 +199,7 @@ async def bootstrap():
     users = await auth_store.list_users()
     return {
         "has_users": len(users) > 0,
+        "initial_password_file": auth_store.initial_password_path().is_file(),
         "head_admin_username": None if users else "Jadmin",
     }
 

@@ -68,6 +68,42 @@ def is_low_confidence_phantom(
     return avg_conf < max_avg_conf and lowconf_frac >= min_lowconf_frac
 
 
+def recurring_dialogue_starts(segments: list, *, start_key="start") -> set:
+    """Identify short refrains with independent surrounding dialogue.
+
+    Require four well-spaced occurrences and three different intervening
+    responses. A rapid echo, repeated block or isolated phantom doesn't
+    qualify. Only apply this to source audio, never inferred translations.
+    """
+    from collections import defaultdict
+
+    groups = defaultdict(list)
+    for i, seg in enumerate(segments):
+        text = (_seg_get(seg, "text") or "").strip()
+        if not text or _is_marker_text(text) or len(text) > 24:
+            continue
+        groups[text].append(i)
+    protected = set()
+    for indices in groups.values():
+        if len(indices) < 4:
+            continue
+        try:
+            starts = [float(_seg_get(segments[i], start_key)) for i in indices]
+            if any(float(_seg_get(segments[i], "no_speech_prob") or 0) >= 0.5
+                   for i in indices):
+                continue
+        except (TypeError, ValueError):
+            continue
+        if any(j <= i + 1 or b - a < 12 for i, j, a, b in
+               zip(indices, indices[1:], starts, starts[1:])):
+            continue
+        responses = {(_seg_get(segments[i + 1], "text") or "").strip()
+                     for i in indices[:-1]}
+        if sum(bool(r) and not _is_marker_text(r) for r in responses) >= 3:
+            protected.update(starts)
+    return protected
+
+
 def drop_repetition_loops(
     segments: list,
     text_key: str = "text",
@@ -75,6 +111,8 @@ def drop_repetition_loops(
     similarity_threshold: float = 0.9,
     long_block_chars: int = 24,
     fuzzy_window: int = 64,
+    start_key: str = "start",
+    protected_starts: set | None = None,
 ) -> tuple[list, int]:
     """Remove Whisper repetition-loop hallucinations.
 
@@ -112,6 +150,9 @@ def drop_repetition_loops(
     out = []
     dropped = 0
     for seg in segments or []:
+        if protected_starts and _seg_get(seg, start_key) in protected_starts:
+            out.append(seg)
+            continue
         raw = (seg.get(text_key, "") or "").strip() if isinstance(seg, dict) else \
             (getattr(seg, text_key, "") or "").strip()
         if not raw:
@@ -161,6 +202,7 @@ def drop_scattered_duplicates(
     *,
     threshold: int = 4,
     keep: int = 1,
+    protected_starts: set | None = None,
 ) -> tuple[list, int]:
     """Collapse a phrase that recurs VERBATIM ``threshold``+ times across the
     whole timeline down to its first ``keep`` occurrence(s).
@@ -192,6 +234,9 @@ def drop_scattered_duplicates(
     out: list = []
     dropped = 0
     for seg in segments or []:
+        if protected_starts and _seg_get(seg, "start") in protected_starts:
+            out.append(seg)
+            continue
         raw = (_seg_get(seg, text_key, "") or "").strip()
         if not raw or _is_marker_text(raw):
             out.append(seg)
@@ -770,6 +815,7 @@ def drop_repeated_sentences(
     similarity: float = 0.70,
     min_content_words: int = 4,
     skip_no_speech_above: float = 0.75,
+    protected_starts: set | None = None,
 ) -> tuple[list, int]:
     """Remove sentences that near-repeat a sentence from a nearby earlier cue.
 
@@ -785,6 +831,9 @@ def drop_repeated_sentences(
     out: list = []
     dropped = 0
     for cue_idx, seg in enumerate(segments):
+        if protected_starts and _seg_get(seg, start_key) in protected_starts:
+            out.append(seg)
+            continue
         txt = (_seg_get(seg, text_key, "") or "").strip()
         start = float(_seg_get(seg, start_key, 0) or 0)
         if not txt:

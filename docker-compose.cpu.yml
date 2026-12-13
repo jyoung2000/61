@@ -1,0 +1,61 @@
+# Standalone CPU service. Use docker compose -f docker-compose.cpu.yml up -d --build
+# Add --profile ollama before "up" to include a local language model server.
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: standalone
+      args:
+        BUILD_SHA: ${BUILD_SHA:-unknown}
+        BUILD_SUBJECT: ${BUILD_SUBJECT:-}
+    image: clipai:standalone
+    restart: unless-stopped
+    ports:
+      - "${CLIPAI_BIND:-127.0.0.1}:${CLIPAI_PORT:-1353}:1353"
+    volumes:
+      - ./data/uploads:/data/uploads
+      - ./data/outputs:/data/outputs
+      - ./data/logs:/data/logs
+      - ./data/fonts:/data/fonts
+      - ./data/auth:/data/auth
+      - ./data/companion-cache:/config/companion-cache
+      - whisper_models:/root/.cache/huggingface
+      - local_models:/data/models
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PYTHONUNBUFFERED: "1"
+      GPU_ACCELERATION_ENABLED: "false"
+      GPU_STRICT_REMOTE: "false"
+      WHISPER_CPU_KEEP_ALIVE_S: "${WHISPER_CPU_KEEP_ALIVE_S:-120}"
+      WHISPER_CPU_BATCH_SIZE: "${WHISPER_CPU_BATCH_SIZE:-8}"
+      CLIPAI_ANIME_ANCHOR: "1"
+      CLIPAI_MUSIC_BEAT_SNAP: "1"
+      CLIPAI_GAMEPLAY_TRACKER: "1"
+      CLIPAI_EDITORIAL_PRIOR: "1"
+      CLIPAI_THIRDS_BIAS: "1"
+      CLIPAI_GAZE_LEAD_ROOM_V2: "1"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:1353/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 60s
+
+  ollama:
+    image: ollama/ollama:latest
+    profiles: [ollama]
+    restart: unless-stopped
+    volumes:
+      - ollama_models:/root/.ollama
+    environment:
+      OLLAMA_MAX_LOADED_MODELS: "1"
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_KEEP_ALIVE: "5m"
+
+volumes:
+  ollama_models:
+  whisper_models:
+  local_models:

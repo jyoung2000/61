@@ -47,12 +47,6 @@ _VISION_JSON_SUFFIX_SIMPLE = (
     'IMPORTANT: Estimate the ACTUAL position. Vary your answer per frame.'
 )
 
-# Minimal prompt for two-stage vision fast scan
-_QUICK_SCAN_PROMPT = (
-    "Rate this frame's visual interest from 1-10. "
-    'Return ONLY a JSON object: {"score": <int>}'
-)
-
 # Default concurrency for vision frame analysis. Higher values pipeline
 # the HTTP/setup overhead while the GPU still serializes the actual
 # inference, giving a real speedup with no quality cost. Override via
@@ -2275,75 +2269,8 @@ class OllamaProvider(ChunkedClipDetectionMixin, AIProvider):
         # llava:7b) compress their score range to 1-4 for most content, causing the
         # threshold filter to reject 99% of frames. The detailed analysis on all
         # frames is more reliable and avoids the 2x API call overhead.
-        skip_quick_scan = True
-
-        if skip_quick_scan:
-            logger.info(
-                "Ollama: skipping quick scan — %d frames to analyze",
-                len(interesting_indices),
-            )
-        elif total > 10:
-            # Stage 1: Quick scan to identify visually interesting frames
-            quick_scores = []
-            for fi, frame in enumerate(frames):
-                if cancel_check:
-                    cancel_check()
-                if not frame.base64:
-                    quick_scores.append(0)
-                    continue
-                try:
-                    raw = await self._call_vision(_QUICK_SCAN_PROMPT, frame.base64)
-                    text = raw.strip()
-                    if text.startswith("```"):
-                        text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-                    json_start = text.find("{")
-                    json_end = text.rfind("}") + 1
-                    if json_start >= 0 and json_end > json_start:
-                        parsed = json.loads(text[json_start:json_end])
-                        score = int(parsed.get("score", 5))
-                    else:
-                        score = 5
-                    quick_scores.append(score)
-                    consecutive_failures = 0
-                except Exception:
-                    quick_scores.append(5)  # assume interesting on failure
-                    consecutive_failures += 1
-                    if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-                        logger.error(
-                            "Ollama quick scan: %d consecutive failures — aborting scan, "
-                            "treating remaining frames as interesting",
-                            consecutive_failures,
-                        )
-                        # Fill remaining frames with default score
-                        quick_scores.extend([5] * (total - len(quick_scores)))
-                        break
-
-            # Keep frames scoring at or above threshold, always include first and last
-            interesting_indices = {0, total - 1}
-            for i, score in enumerate(quick_scores):
-                if score >= QUICK_SCAN_THRESHOLD:
-                    interesting_indices.add(i)
-
-            # Minimum scene guarantee: at least 1 scene per 5 minutes of video
-            if frames:
-                video_duration = frames[-1].timestamp - frames[0].timestamp
-                min_scenes = max(10, int(video_duration / 300))
-                original_count = len(interesting_indices)
-                if len(interesting_indices) < min_scenes:
-                    step = max(1, total // min_scenes)
-                    for i in range(0, total, step):
-                        interesting_indices.add(i)
-                    logger.info(
-                        "Ollama: quick scan only found %d interesting frames, "
-                        "padded to %d with even sampling (min=%d for %.0f min video)",
-                        original_count, len(interesting_indices),
-                        min_scenes, video_duration / 60,
-                    )
-
-            skipped = total - len(interesting_indices)
-            if skipped > 0:
-                logger.info("Two-stage vision: skipping %d/%d low-interest frames (threshold=%d)",
-                            skipped, total, QUICK_SCAN_THRESHOLD)
+        logger.info("Ollama: skipping quick scan — %d frames to analyze",
+                    len(interesting_indices))
 
         # Stage 2: Full analysis with concurrency limiter
 

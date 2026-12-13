@@ -1,6 +1,6 @@
 from dataclasses import dataclass, replace
 from pydantic_settings import BaseSettings
-from typing import Optional
+from typing import Literal, Optional
 from functools import lru_cache
 
 
@@ -401,6 +401,13 @@ class Settings(BaseSettings):
     # mixed / quiet / noisy source material — this is the single
     # biggest reason Whisper drops faint speech.
     WHISPER_AUDIO_PRECONDITION: bool = True
+    WHISPER_PRECONDITION_NORMALIZER: Literal["loudnorm", "dynaudnorm", "none"] = "loudnorm"
+    # These alter the audio or cue boundaries. Compare representative jobs first.
+    PIPELINE_REUSE_JOB_AUDIO: bool = False
+    WHISPER_BATCHED_TIMESTAMPS: bool = False
+    WHISPER_CPU_BATCH_SIZE: int = 16
+    # Retain one CPU model briefly between jobs. Zero releases at each handoff.
+    WHISPER_CPU_KEEP_ALIVE_S: int = 0
     # The afftdn (FFT spectral denoiser) step of the preconditioning chain is
     # CPU-bound at only a few × realtime — on a 2 h track it can add ~15-20
     # min to the "frame+audio extraction" stage, during which the run LOOKS
@@ -1452,9 +1459,9 @@ class Settings(BaseSettings):
     REFRAMER_ACQUIRE_QUEUE_DEPTH: int = 4
 
     # ── Offline NMT throughput ──
-    # CTranslate2 worker threads for the CPU Marian/Opus engines. The batched
-    # decode path splits each batch across inter_threads workers; 0 = auto
-    # (half the cores, capped at 4). intra_threads 0 keeps CT2's default.
+    # CTranslate2 worker threads for the CPU Marian/Opus engines.
+    # Auto shares the available physical cores across at most four workers.
+    # Positive settings override the automatic per-worker or worker count.
     NMT_CT2_INTER_THREADS: int = 0
     NMT_CT2_INTRA_THREADS: int = 0
     # Cues per NMT batch. The engines decode a whole batch in ONE CT2 call

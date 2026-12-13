@@ -9,6 +9,8 @@ import numpy as np
 import json
 import re
 import subprocess
+import tempfile
+import wave
 import threading
 import os
 import sys
@@ -26,6 +28,7 @@ from backend.services.reframer_models import (
     LedgerBin, CoverageLedger, PerceptionResult, SceneSignals, AdaptiveParams,
 )
 from backend.config import settings
+from backend.services.speech_coverage import local_vad_parameters
 
 logger = logging.getLogger("clipai.reframer_audio")
 
@@ -192,8 +195,10 @@ def _decoding_kwargs(transcribe_callable, condition_on_previous_text=None) -> di
     force it (the gap-fill pass forces ``False`` over music/quiet regions
     regardless of the global default).
 
-    These make the decoder REJECT looped / degenerate output instead of
-    emitting it (Task 3):
+    In faster-whisper 1.1.0 batched mode only the repetition controls
+    and first temperature here affect decoding. Prompt/hotwords are passed
+    separately. Previous-text conditioning, silence/logprob/compression
+    thresholds and temperature fallback apply to sequential decoding.
       * ``condition_on_previous_text`` defaults OFF — it is the primary driver
         of the looped-narration hallucination on music / singing.
       * ``no_repeat_ngram_size`` blocks verbatim n-gram loops within a window.
@@ -235,6 +240,30 @@ def _decoding_kwargs(transcribe_callable, condition_on_previous_text=None) -> di
         # kwarg. The caller still sets condition_on_previous_text explicitly.
         return {}
     return {k: v for k, v in desired.items() if k in params}
+
+
+def _cpu_batch_size():
+    return max(1, min(64, int(getattr(settings, "WHISPER_CPU_BATCH_SIZE", 16))))
+
+
+def _batched_decoding_kwargs(transcribe):
+    kwargs = _decoding_kwargs(transcribe)
+    if getattr(settings, "WHISPER_BATCHED_TIMESTAMPS", False):
+        kwargs["without_timestamps"] = False
+    return kwargs
+
+
+def _batched_windows(windows, sample_rate=16000):
+    """Batched 1.1.0 expects sample ranges, sequential expects flat seconds."""
+    chunks = []
+    for start, end in windows:
+        lo = max(0, round(float(start) * sample_rate))
+        hi = round(float(end) * sample_rate)
+        while lo < hi:
+            stop = min(hi, lo + 30 * sample_rate)
+            chunks.append({"start": lo, "end": stop})
+            lo = stop
+    return chunks
 
 
 def _detect_language_multiwindow(engine, video_path: str, duration_ms: int):
@@ -286,6 +315,21 @@ def _detect_language_multiwindow(engine, video_path: str, duration_ms: int):
     lang, score = max(votes.items(), key=lambda kv: kv[1])
     detail = ', '.join(f'{k}:{v:.2f}' for k, v in sorted(votes.items(), key=lambda kv: -kv[1]))
     return lang, score, detail
+
+
+def _audio_extract_timeout(video_path: str, floor_s: int = 600) -> int:
+    """Timeout for a full audio extraction, scaled to the source size.
+
+    Demuxing the audio out of a container means reading the whole file, so
+    the cost tracks its size, not its duration. Assume at least 20 MB/s of
+    sustained read (a spinning array disk) with a 10-minute floor. Fixed
+    120-180 s caps expired on long or high-bitrate sources and each one
+    silently switched its feature off for that job.
+    """
+    try:
+        return max(floor_s, int(os.path.getsize(video_path) / (20 * 1024 * 1024)))
+    except OSError:
+        return floor_s
 
 
 def _vad_parameters() -> dict:
@@ -368,6 +412,50 @@ def _wait_for_sibling_audio(final_path: str, part_path: str,
     except Exception:
         pass
     return os.path.isfile(final_path) and os.path.getsize(final_path) > 1024
+
+
+def usable_job_wav(wav: str, video_path: str) -> bool:
+    """Check the job PCM header, physical length and source freshness."""
+    try:
+        if os.path.isfile(video_path) and os.path.getmtime(wav) < os.path.getmtime(video_path):
+            return False
+        with wave.open(wav, "rb") as stream:
+            if (stream.getnchannels(), stream.getframerate(), stream.getsampwidth()) != (1, 16000, 2):
+                return False
+            if stream.getnframes() <= 0:
+                return False
+            # A truncated WAV can still advertise the original frame count.
+            stream.setpos(stream.getnframes() - 1)
+            return len(stream.readframes(1)) == 2
+    except (OSError, EOFError, wave.Error):
+        return False
+
+
+def _shared_job_audio(video_path: str, duration_ms: int = 0) -> Optional[str]:
+    """Borrow a valid, complete job WAV only when reuse was requested."""
+    if not getattr(settings, "PIPELINE_REUSE_JOB_AUDIO", False):
+        return None
+    wav = os.path.join(os.path.dirname(video_path), "audio.wav")
+    if not _wait_for_sibling_audio(wav, wav + ".part.wav", duration_ms, grace_s=0):
+        return None
+    return wav if usable_job_wav(wav, video_path) else None
+
+
+def _extract_pass_audio(video_path: str, prefix: str) -> str:
+    """Create a private WAV. The caller owns the returned path on success."""
+    fd, path = tempfile.mkstemp(prefix=prefix, suffix=".wav")
+    os.close(fd)
+    try:
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", video_path, "-vn",
+             "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", path],
+            capture_output=True, check=True, timeout=_audio_extract_timeout(video_path))
+        if os.path.getsize(path) <= 44:
+            raise ValueError("empty audio track")
+        return path
+    except Exception:
+        Path(path).unlink(missing_ok=True)
+        raise
 
 
 def _absolutize_slice_segment(seg: dict, ss: float, dur: float) -> bool:
@@ -606,8 +694,10 @@ def _drop_repetition_loops(segments: list) -> list:
     interjections like "了解") and drops the rest. Operates on the segment
     dicts (``text`` + ``start_sec``/``end_sec``); order-preserving.
     """
-    from backend.services.transcript_dedup import drop_repetition_loops
-    out, dropped = drop_repetition_loops(segments, text_key="text")
+    from backend.services.transcript_dedup import drop_repetition_loops, recurring_dialogue_starts
+    starts = recurring_dialogue_starts(segments, start_key="start_sec")
+    out, dropped = drop_repetition_loops(segments, text_key="text", protected_starts=starts,
+                                         start_key="start_sec")
     if dropped > 0:
         logger.info(
             "repetition-loop filter removed %d duplicated hallucination segment(s)",
@@ -1019,7 +1109,7 @@ class RemoteWhisperEngine:
 
         def _tick():
             t0 = _time.monotonic()
-            while not stop.wait(RemoteWhisperClient._KEEPALIVE_TICK_S):
+            while not stop.wait(RemoteWhisperEngine._KEEPALIVE_TICK_S):
                 mins = int((_time.monotonic() - t0) / 60)
                 try:
                     from backend.services.pipeline import set_heartbeat_stage
@@ -1410,6 +1500,8 @@ class AudioIntelligence:
 
     # Class-level model cache — survives across Perceiver instances
     _cached_engine = None
+    _cpu_expiry = None
+    _cache_lock = threading.RLock()
     _cached_model_name = None
     _cached_device = None
     # Sticky record of the model/device that ACTUALLY loaded most recently.
@@ -1441,10 +1533,63 @@ class AudioIntelligence:
     }
 
     @classmethod
+    def release_cpu_cache(cls):
+        """Drop the CPU cache now or after a short idle period, without CUDA GC."""
+        with cls._cache_lock:
+            cls._schedule_cpu_release()
+
+    @classmethod
+    def _schedule_cpu_release(cls):
+        if cls._cpu_expiry is not None:
+            cls._cpu_expiry.cancel()
+            cls._cpu_expiry = None
+        if not str(cls._cached_device).startswith("cpu"):
+            return
+        delay = max(0, settings.WHISPER_CPU_KEEP_ALIVE_S)
+        if delay:
+            try:
+                import psutil
+                free = psutil.virtual_memory().available
+                # psutil can report the host's available RAM in a container.
+                limit = Path("/sys/fs/cgroup/memory.max")
+                if limit.is_file():
+                    cap = limit.read_text().strip()
+                    if cap != "max":
+                        free = min(free, int(cap) - int(limit.with_name("memory.current").read_text()))
+                if free < 2 * 1024**3:
+                    delay = 0
+            except (ImportError, OSError, ValueError):
+                delay = 0
+        if not delay:
+            cls._cached_engine = cls._cached_model_name = cls._cached_device = None
+            return
+
+        def expire():
+            with cls._cache_lock:
+                if cls._cpu_expiry is timer and str(cls._cached_device).startswith("cpu"):
+                    cls._cpu_expiry = None
+                    cls._cached_engine = cls._cached_model_name = cls._cached_device = None
+
+        timer = threading.Timer(delay, expire)
+        timer.daemon = True
+        cls._cpu_expiry = timer
+        timer.start()
+
+    @classmethod
     def _record_loaded(cls, model_name, device):
         """Stamp the model/device that just loaded (sticky, for the GUI)."""
         cls._last_loaded_model_name = model_name
         cls._last_loaded_device = device
+        if str(device).startswith("cpu") and settings.WHISPER_CPU_KEEP_ALIVE_S > 0:
+            cls.release_cpu_cache()
+
+    def _cache_model(self):
+        cls = AudioIntelligence
+        with cls._cache_lock:
+            cls._cached_engine = self.engine
+            cls._cached_model_name = self.model_name
+            cls._cached_device = self.device_used
+            cls._record_loaded(self.model_name, self.device_used)
 
     @classmethod
     def gpu_residency_estimate(cls) -> dict:
@@ -1590,12 +1735,17 @@ class AudioIntelligence:
             f'Whisper model requested: {self.requested_model_name}')
 
         # Check if we already have this model loaded (skip re-download)
-        if (AudioIntelligence._cached_engine is not None
-                and AudioIntelligence._cached_model_name == self.model_name):
-            self.engine = AudioIntelligence._cached_engine
-            self.device_used = AudioIntelligence._cached_device
-            self.available = True
-            AudioIntelligence._record_loaded(self.model_name, self.device_used)
+        with AudioIntelligence._cache_lock:
+            reuse = (AudioIntelligence._cached_engine is not None
+                     and AudioIntelligence._cached_model_name == self.model_name
+                     and (settings.GPU_ACCELERATION_ENABLED
+                          or not str(AudioIntelligence._cached_device).startswith("cuda")))
+            if reuse:
+                self.engine = AudioIntelligence._cached_engine
+                self.device_used = AudioIntelligence._cached_device
+                self.available = True
+                AudioIntelligence._record_loaded(self.model_name, self.device_used)
+        if reuse:
             # Re-derive batch size from the cached device tier so a reused
             # GPU engine doesn't suddenly run with the wrong workspace.
             if self.device_used and self.device_used.startswith('cuda'):
@@ -1608,55 +1758,30 @@ class AudioIntelligence:
                 except Exception:
                     self._batch_size = 16
             else:
-                self._batch_size = 16
+                self._batch_size = _cpu_batch_size()
             log.log_stage('AUDIO',
                 f'Whisper {self.model_name} already loaded ({self.device_used}, '
                 f'batch={self._batch_size}) — using cached')
             return True
 
-        # ── Diagnose CUDA ──
+        # CTranslate2 can run batched inference on CPU. Honor an explicit
+        # CPU selection even on a host where the CUDA runtime is visible.
         cuda_available = False
-        cuda_reason = "unknown"
-
-        try:
-            import torch
-            torch_cuda = torch.cuda.is_available()
-            torch_build = 'CUDA' if torch_cuda else 'CPU-ONLY'
-            log.log_stage('AUDIO', f'PyTorch {torch.__version__} ({torch_build})')
-            if torch_cuda:
-                gpu_name = torch.cuda.get_device_name(0)
-                vram_gb = torch.cuda.get_device_properties(0).total_mem / 1073741824
-                log.log_stage('AUDIO', f'GPU: {gpu_name} ({vram_gb:.1f} GB)')
-            else:
-                log.log_stage('AUDIO',
-                    '*** PyTorch is CPU-only. Batched transcription will fail. ***\n'
-                    '  FIX: pip install torch --index-url https://download.pytorch.org/whl/cu121')
-        except Exception:
-            pass
-
-        try:
-            import ctranslate2
+        cuda_reason = "CPU selected"
+        if settings.GPU_ACCELERATION_ENABLED:
             try:
-                cuda_types = ctranslate2.get_supported_compute_types('cuda')
-                if cuda_types:
-                    cuda_available = True
-                    cuda_reason = "ctranslate2 CUDA OK"
-                    log.log_stage('AUDIO', f'CTranslate2 CUDA: {cuda_types}')
-                else:
-                    cuda_reason = "ctranslate2 no CUDA"
-                    log.log_stage('AUDIO',
-                        'CTranslate2 has no CUDA support. Fix: pip install ctranslate2 --force-reinstall')
-            except Exception as e:
-                cuda_reason = f"ctranslate2 error: {e}"
-                log.log_stage('AUDIO', f'CTranslate2 CUDA check failed: {e}')
-        except ImportError:
-            try:
-                import torch
-                if torch.cuda.is_available():
-                    cuda_available = True
-                    cuda_reason = "torch CUDA"
-            except Exception:
-                pass
+                import ctranslate2
+                cuda_available = bool(ctranslate2.get_supported_compute_types("cuda"))
+                cuda_reason = "CTranslate2 CUDA" if cuda_available else "no CUDA compute types"
+            except (ImportError, AttributeError):
+                try:
+                    import torch
+                    cuda_available = torch.cuda.is_available()
+                    cuda_reason = "PyTorch CUDA probe"
+                except ImportError:
+                    cuda_reason = "CUDA probe unavailable"
+            except Exception as exc:
+                cuda_reason = f"CUDA probe failed: {exc}"
 
         log.log_stage('AUDIO', f'CUDA: available={cuda_available}, reason={cuda_reason}')
 
@@ -1702,14 +1827,15 @@ class AudioIntelligence:
         }
         _gpu_free_gb = None
         _gpu_total_gb = None
-        try:
-            import torch as _torch
-            if _torch.cuda.is_available():
-                _free_bytes, _total_bytes = _torch.cuda.mem_get_info()
-                _gpu_free_gb = _free_bytes / 1_073_741_824
-                _gpu_total_gb = _total_bytes / 1_073_741_824
-        except Exception:
-            pass
+        if cuda_available:
+            try:
+                import torch as _torch
+                if _torch.cuda.is_available():
+                    _free_bytes, _total_bytes = _torch.cuda.mem_get_info()
+                    _gpu_free_gb = _free_bytes / 1_073_741_824
+                    _gpu_total_gb = _total_bytes / 1_073_741_824
+            except Exception:
+                pass
 
         # On small GPUs (≤4 GB cards like the GTX 1650) prefer
         # ``int8_float16`` over plain ``float16`` so models from medium
@@ -1762,11 +1888,10 @@ class AudioIntelligence:
                     self.model_name, device=device, compute_type=compute)
                 self.available = True
                 self.device_used = f'{device}_{compute}'
+                if device == 'cpu':
+                    self._batch_size = _cpu_batch_size()
                 # Cache for reuse
-                AudioIntelligence._cached_engine = self.engine
-                AudioIntelligence._cached_model_name = self.model_name
-                AudioIntelligence._cached_device = self.device_used
-                AudioIntelligence._record_loaded(self.model_name, self.device_used)
+                self._cache_model()
                 log.log_stage('AUDIO', f'Whisper ready: {tier}')
                 # The user's requested model loaded — honor it (Task 4). If we
                 # only fit it by falling to CPU while a GPU was available, say so
@@ -1809,10 +1934,8 @@ class AudioIntelligence:
                 self.available = True
                 self.model_name = 'base'
                 self.device_used = 'cpu_int8_base'
-                AudioIntelligence._cached_engine = self.engine
-                AudioIntelligence._cached_model_name = 'base'
-                AudioIntelligence._cached_device = self.device_used
-                AudioIntelligence._record_loaded('base', self.device_used)
+                self._batch_size = _cpu_batch_size()
+                self._cache_model()
                 log.log_stage('AUDIO',
                     f'Whisper ready: CPU int8 base (effective model=base, '
                     f'requested={self.requested_model_name})')
@@ -1829,7 +1952,7 @@ class AudioIntelligence:
                     audio_path_override: Optional[str] = None,
                     remote_only: bool = False) -> dict:
         """Transcribe the video's audio track.
-        Optimized for speed: beam_size=1 (greedy), larger batch_size.
+        Use the configured beam and the hardware-specific batch size.
 
         ``remote_only`` (used by the perceiver's CONCURRENT transcription that
         overlaps face detection): never fall back to the LOCAL CUDA/CPU engine —
@@ -1853,9 +1976,8 @@ class AudioIntelligence:
 
         whisper_lang = None if language in ('auto', '', None) else language
 
+        _own_audio = False
         try:
-            import tempfile
-            _own_audio = False
             if audio_path_override and os.path.exists(audio_path_override):
                 # A pre-separated vocal stem (already 16 kHz mono) was supplied
                 # by the vocal-separation stage — transcribe it directly instead
@@ -1889,7 +2011,7 @@ class AudioIntelligence:
                     _sibling_wav, _sibling_wav + ".part.wav", duration_ms,
                     grace_s=float(getattr(
                         settings, "PIPELINE_SHARED_AUDIO_GRACE_S", 10.0)))
-                if _sibling_ready:
+                if _sibling_ready and usable_job_wav(_sibling_wav, video_path):
                     audio_path = _sibling_wav
                     _own_audio = False  # shared file — must NOT be deleted below
                     log.log_stage('AUDIO',
@@ -1897,7 +2019,8 @@ class AudioIntelligence:
                         f'({os.path.getsize(audio_path) / 1048576:.1f} MB) — '
                         'skipping redundant re-extraction')
                 else:
-                    audio_path = tempfile.mktemp(suffix='.wav')
+                    fd, audio_path = tempfile.mkstemp(prefix='clipai_asr_', suffix='.wav')
+                    os.close(fd)
                     _own_audio = True
                     log.log_stage('AUDIO',
                         f'Extracting audio from {os.path.basename(video_path)}'
@@ -1911,7 +2034,8 @@ class AudioIntelligence:
                         from backend.services.pipeline_helpers import build_precondition_filters
                         _af = build_precondition_filters(
                             True, (duration_ms or 0) / 1000.0,
-                            float(getattr(settings, "WHISPER_PRECONDITION_DENOISE_MAX_MIN", 0) or 0))
+                            float(getattr(settings, "WHISPER_PRECONDITION_DENOISE_MAX_MIN", 0) or 0),
+                            getattr(settings, "WHISPER_PRECONDITION_NORMALIZER", "loudnorm"))
                         if _af:
                             _extract_cmd += ['-af', _af]
                     _extract_cmd += ['-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le',
@@ -1929,7 +2053,8 @@ class AudioIntelligence:
                         log.log_error('AUDIO',
                             f'Audio extraction timed out after {_extract_timeout}s')
 
-                    if not os.path.exists(audio_path):
+                    if (result is None or result.returncode or
+                            not os.path.isfile(audio_path) or os.path.getsize(audio_path) <= 44):
                         log.log_error(
                             'AUDIO',
                             'Audio extraction failed'
@@ -1942,14 +2067,16 @@ class AudioIntelligence:
                             log.log_stage('AUDIO',
                                 'Preconditioned extract failed — retrying without filters')
                             try:
-                                subprocess.run([
+                                result = subprocess.run([
                                     'ffmpeg', '-y', '-i', video_path,
                                     '-vn', '-ac', '1', '-ar', '16000',
                                     '-c:a', 'pcm_s16le', audio_path,
                                 ], capture_output=True, timeout=max(600, _dur_s + 120))
                             except subprocess.TimeoutExpired:
+                                result = None
                                 log.log_error('AUDIO', 'Plain extraction also timed out')
-                        if not os.path.exists(audio_path):
+                        if (result is None or result.returncode or not os.path.isfile(audio_path)
+                                or os.path.getsize(audio_path) <= 44):
                             return {'speech_active': {}, 'segments': [], 'language': ''}
 
             audio_size = os.path.getsize(audio_path)
@@ -2045,11 +2172,6 @@ class AudioIntelligence:
                         # the compute summary shows what actually ran.
                         self.model_name = _remote_model
                         AudioIntelligence._record_loaded(_remote_model, 'remote')
-                        if _own_audio:
-                            try:
-                                os.remove(audio_path)
-                            except Exception:
-                                pass
                         return _result
                     # The server ANSWERED (200 OK) but its transcript was
                     # rejected — filtered to nothing, or degenerate per the
@@ -2070,11 +2192,6 @@ class AudioIntelligence:
                         'Remote Whisper failed — remote_only set; deferring the '
                         'local fallback to a sequential pass (keeps the local GPU '
                         'for face detection)')
-                    if _own_audio:
-                        try:
-                            os.remove(audio_path)
-                        except Exception:
-                            pass
                     return {'speech_active': {}, 'segments': [], 'language': '',
                             '_remote_failed': True}
                 log.log_stage('AUDIO',
@@ -2086,11 +2203,6 @@ class AudioIntelligence:
                 if not self.try_load(force_local=True):
                     log.log_stage('AUDIO',
                         'Local Whisper fallback also unavailable — no transcript')
-                    if _own_audio:
-                        try:
-                            os.remove(audio_path)
-                        except Exception:
-                            pass
                     return {'speech_active': {}, 'segments': [], 'language': ''}
 
             # ── Cloud transcription provider (audit Phase 4.1) ──
@@ -2112,11 +2224,6 @@ class AudioIntelligence:
                                 _cloud, audio_path, duration_ms, log, on_progress,
                                 pinned_language=whisper_lang)
                             if _result is not None:
-                                if _own_audio:
-                                    try:
-                                        os.remove(audio_path)
-                                    except Exception:
-                                        pass
                                 return _result
                         log.log_stage('AUDIO',
                             'Cloud transcription failed — falling back to local Whisper')
@@ -2223,22 +2330,23 @@ class AudioIntelligence:
                 from faster_whisper import BatchedInferencePipeline
                 batched = BatchedInferencePipeline(model=self.engine)
                 _bias = _vocab_bias_kwargs(batched.transcribe, language)
-                _decode = _decoding_kwargs(batched.transcribe)
+                _decode = _batched_decoding_kwargs(batched.transcribe)
                 segments_iter, info = batched.transcribe(
                     audio_path, batch_size=self._batch_size,
                     language=whisper_lang,
                     beam_size=_beam_size(), vad_filter=True,
-                    vad_parameters=_vad_parameters(),
+                    vad_parameters=local_vad_parameters(_vad_parameters()),
                     word_timestamps=True,
                     no_speech_threshold=_ns_threshold,
                     **_decode,
                     **_bias,
                 )
                 log.log_stage('AUDIO',
-                    f'Using batched inference (batch={self._batch_size}, beam=5, '
-                    f'no_speech_thresh={_ns_threshold}, '
-                    f'cond_prev={_decode.get("condition_on_previous_text")}, '
-                    f'no_repeat_ngram={_decode.get("no_repeat_ngram_size")})')
+                    f'Using batched inference (batch={self._batch_size}, beam={_beam_size()}, '
+                    f'timestamp_tokens={not _decode.get("without_timestamps", True)}, '
+                    f'no_repeat_ngram={_decode.get("no_repeat_ngram_size")}, '
+                    f'repetition_penalty={_decode.get("repetition_penalty")}, '
+                    f'first temperature only, bias={list(_bias)})')
             except Exception as e:
                 err_str = str(e)
                 log.log_stage('AUDIO', f'Batched inference failed: {err_str[:120]}')
@@ -2258,7 +2366,7 @@ class AudioIntelligence:
                 segments_iter, info = self.engine.transcribe(
                     audio_path, language=whisper_lang,
                     beam_size=_beam_size(), vad_filter=True,
-                    vad_parameters=_vad_parameters(),
+                    vad_parameters=local_vad_parameters(_vad_parameters()),
                     word_timestamps=True,
                     no_speech_threshold=_ns_threshold,
                     **_decode,
@@ -2622,13 +2730,6 @@ class AudioIntelligence:
 
             report = ledger.coverage_report()
 
-            # Only delete the temp WAV we extracted ourselves; a supplied
-            # vocal-stem override is owned (and cleaned up) by the caller.
-            if _own_audio:
-                try:
-                    os.remove(audio_path)
-                except Exception:
-                    pass
 
             elapsed = log.stop_timer('transcribe')
             speed_ratio = duration_sec / max(0.01, elapsed)
@@ -2682,6 +2783,13 @@ class AudioIntelligence:
         except Exception as e:
             log.log_error('AUDIO', f'Transcription failed: {e}')
             return {'speech_active': {}, 'segments': [], 'language': ''}
+        finally:
+            # Keep the audio through forced alignment, including on CPU fallback.
+            if _own_audio:
+                try:
+                    os.remove(audio_path)
+                except OSError:
+                    pass
 
     def _finalize_cloud_transcription(self, cloud: dict, audio_path: str,
                                       duration_ms: int, log, on_progress,
@@ -3167,7 +3275,7 @@ class AudioIntelligence:
           * degenerate word timestamps (the batched-inference word-timing
             failure mode) — these are re-timed by a sequential decode.
 
-        Each candidate is re-decoded individually via ``clip_timestamps``
+        Each candidate is re-decoded individually on its padded audio window
         with beam_size=WHISPER_REDECODE_BEAM and patience>1. The original
         entry is replaced in place only when the redecode is measurably
         better (higher avg_logprob and not itself a hallucination).
@@ -3225,6 +3333,24 @@ class AudioIntelligence:
         if 'patience' in params:
             extra['patience'] = 1.5
 
+        # Seek directly in the normal PCM job WAV. On long recordings this
+        # bounds memory to the candidate's padded window. For other codecs
+        # decode once. If neither works, keep the engine's path fallback.
+        _sr = int(getattr(getattr(self.engine, "feature_extractor", None),
+                          "sampling_rate", 16000) or 16000)
+        _pcm = None
+        try:
+            with wave.open(str(audio_path), "rb") as wav:
+                seekable = (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, _sr)
+        except (OSError, EOFError, wave.Error):
+            seekable = False
+        if not seekable:
+            try:
+                from faster_whisper.audio import decode_audio
+                _pcm = decode_audio(audio_path, sampling_rate=_sr)
+            except Exception:
+                pass
+
         replaced = 0
         for idx, degenerate in candidates:
             entry = segments[idx]
@@ -3232,16 +3358,39 @@ class AudioIntelligence:
             w_end = entry['end_sec'] + 0.2
             if w_end - w_start < 0.15:
                 continue
+            _t_off = 0.0
             try:
-                seg_iter, _info = self.engine.transcribe(
-                    audio_path,
-                    language=whisper_lang,
-                    vad_filter=False,
-                    word_timestamps=True,
-                    clip_timestamps=[w_start, w_end],
-                    **extra,
-                    **_decode,
-                )
+                _clip = None
+                first, last = int(w_start * _sr), int(w_end * _sr)
+                if seekable:
+                    with wave.open(str(audio_path), "rb") as wav:
+                        wav.setpos(min(wav.getnframes(), first))
+                        raw = wav.readframes(last - first)
+                    _clip = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+                elif _pcm is not None:
+                    _clip = _pcm[first:last]
+                if _clip is not None and _clip.size < int(0.15 * _sr):
+                    _clip = None
+                if _clip is not None:
+                    seg_iter, _info = self.engine.transcribe(
+                        _clip,
+                        language=whisper_lang,
+                        vad_filter=False,
+                        word_timestamps=True,
+                        **extra,
+                        **_decode,
+                    )
+                    _t_off = first / _sr
+                else:
+                    seg_iter, _info = self.engine.transcribe(
+                        audio_path,
+                        language=whisper_lang,
+                        vad_filter=False,
+                        word_timestamps=True,
+                        clip_timestamps=[w_start, w_end],
+                        **extra,
+                        **_decode,
+                    )
                 new_segs = list(seg_iter)
             except Exception:
                 continue
@@ -3266,8 +3415,8 @@ class AudioIntelligence:
                             conf = getattr(w, 'confidence', 1.0) or 1.0
                         words.append({
                             'word': w.word.strip(),
-                            'start': round(float(w.start), 3),
-                            'end': round(float(w.end), 3),
+                            'start': round(float(w.start) + _t_off, 3),
+                            'end': round(float(w.end) + _t_off, 3),
                             'confidence': round(float(conf), 3),
                         })
             entry['text'] = text
@@ -3599,13 +3748,11 @@ class AudioIntelligence:
         from faster_whisper import WhisperModel
         self.engine = WhisperModel(self.model_name, device='cpu', compute_type='int8')
         self.device_used = 'cpu_int8'
+        self._batch_size = _cpu_batch_size()
         # Re-cache the CPU engine so the next Perceiver in this process
         # doesn't load yet another copy on top of the GPU one we just freed.
-        AudioIntelligence._cached_engine = self.engine
-        AudioIntelligence._cached_model_name = self.model_name
-        AudioIntelligence._cached_device = self.device_used
-        AudioIntelligence._record_loaded(self.model_name, self.device_used)
-        log.log_stage('AUDIO', f'Whisper reloaded on CPU int8 ({self.model_name})')
+        self._cache_model()
+        get_logger().log_stage('AUDIO', f'Whisper reloaded on CPU int8 ({self.model_name})')
 
     def _remote_translate(self, video_path: str, source_lang: str, log) -> List[dict]:
         """Run audio→English translate on the PRIMARY remote whisper GPU (the
@@ -3613,14 +3760,9 @@ class AudioIntelligence:
         ``translate=true``. Returns local-schema segments WITH word timestamps,
         or ``[]`` to fall back to the local engine — e.g. when the remote host
         can't return word-level timing, which tier-A projection requires."""
-        import subprocess as _sp
-        import tempfile as _tf
-        audio_path = os.path.join(_tf.gettempdir(), 'clipai_remote_translate.wav')
+        shared = _shared_job_audio(video_path)
         try:
-            _sp.run(['ffmpeg', '-y', '-i', video_path,
-                     '-vn', '-acodec', 'pcm_s16le', '-ar', '16000', '-ac', '1',
-                     audio_path],
-                    capture_output=True, timeout=180)
+            audio_path = shared or _extract_pass_audio(video_path, 'clipai_remote_translate_')
         except Exception as e:
             log.log_error('TRANSLATE', f'Remote translate audio extract failed: {e}')
             return []
@@ -3681,10 +3823,11 @@ class AudioIntelligence:
             log.log_error('TRANSLATE', f'Remote translate failed: {e}')
             return []
         finally:
-            try:
-                os.remove(audio_path)
-            except Exception:
-                pass
+            if not shared:
+                try:
+                    os.remove(audio_path)
+                except OSError:
+                    pass
 
     def whisper_translate(self, video_path: str, source_lang: str = None,
                           on_progress=None, reuse_loaded: bool = False,
@@ -3786,18 +3929,12 @@ class AudioIntelligence:
             return []
 
         # Extract audio
-        import subprocess as _sp
-        import tempfile as _tf
-        audio_path = os.path.join(_tf.gettempdir(), 'clipai_translate_audio.wav')
+        shared = _shared_job_audio(video_path)
         try:
-            _sp.run(['ffmpeg', '-y', '-i', video_path,
-                     '-vn', '-acodec', 'pcm_s16le', '-ar', '16000', '-ac', '1',
-                     audio_path],
-                    capture_output=True, timeout=120)
+            audio_path = shared or _extract_pass_audio(video_path, 'clipai_translate_')
         except Exception as e:
             log.log_error('TRANSLATE', f'Audio extraction failed: {e}')
             return []
-
         log.log_stage('TRANSLATE',
             f'Whisper native translate: {source_lang or "auto"} → en '
             f'(direct audio→English, single-step)')
@@ -3828,54 +3965,33 @@ class AudioIntelligence:
                 except Exception:
                     pass
 
-            # Windowed decode: flat [start, end, start, end, …] seconds list,
-            # same contract as the gap-fill pass. Dropped (full-file retry)
-            # when the installed faster-whisper doesn't accept it.
+            # The two decoders have different window formats. Passing flat
+            # seconds to the batched path used to retry the entire recording.
             _clip_kwargs = {}
+            _batch_clips = {}
             if windows:
-                _clip_ts: list = []
-                for _ws, _we in windows:
-                    _clip_ts.append(round(float(_ws), 3))
-                    _clip_ts.append(round(float(_we), 3))
-                _clip_kwargs = {"clip_timestamps": _clip_ts}
-                log.log_stage('TRANSLATE',
-                    f'Windowed translate: {len(windows)} window(s), '
-                    f'{sum(e - s for s, e in windows):.0f}s of audio')
+                _chunks = _batched_windows(windows)
+                if not _chunks:
+                    return []
+                _batch_clips = {"clip_timestamps": _chunks}
+                _clip_kwargs = {"clip_timestamps": [
+                    round(float(t), 3) for window in windows for t in window]}
+                log.log_stage('TRANSLATE', f'Windowed translate: {len(_chunks)} chunk(s)')
 
             try:
                 from faster_whisper import BatchedInferencePipeline
                 batched = BatchedInferencePipeline(model=self.engine)
-                _decode = _decoding_kwargs(batched.transcribe)
-                try:
-                    segments_iter, info = batched.transcribe(
-                        audio_path, batch_size=self._batch_size,
-                        language=whisper_lang,
-                        task='translate',  # ← the key difference
-                        beam_size=_beam_size(), vad_filter=True,
-                        vad_parameters=_vad_parameters(),
-                        word_timestamps=True,
-                        no_speech_threshold=float(getattr(
-                            settings, "WHISPER_NO_SPEECH_THRESHOLD", 0.4)),
-                        **_clip_kwargs,
-                        **_decode,
-                    )
-                except TypeError:
-                    if not _clip_kwargs:
-                        raise
-                    log.log_stage('TRANSLATE',
-                        'clip_timestamps unsupported — full-file translate')
-                    _clip_kwargs = {}
-                    segments_iter, info = batched.transcribe(
-                        audio_path, batch_size=self._batch_size,
-                        language=whisper_lang,
-                        task='translate',
-                        beam_size=_beam_size(), vad_filter=True,
-                        vad_parameters=_vad_parameters(),
-                        word_timestamps=True,
-                        no_speech_threshold=float(getattr(
-                            settings, "WHISPER_NO_SPEECH_THRESHOLD", 0.4)),
-                        **_decode,
-                    )
+                segments_iter, info = batched.transcribe(
+                    audio_path, batch_size=self._batch_size,
+                    language=whisper_lang, task='translate',
+                    beam_size=_beam_size(), vad_filter=True,
+                    vad_parameters=local_vad_parameters(_vad_parameters()),
+                    word_timestamps=True,
+                    no_speech_threshold=float(getattr(
+                        settings, "WHISPER_NO_SPEECH_THRESHOLD", 0.4)),
+                    **_batch_clips,
+                    **_batched_decoding_kwargs(batched.transcribe),
+                )
             except Exception as e:
                 err_str = str(e)
                 if self.device_used.startswith('cuda') and (
@@ -3968,9 +4084,10 @@ class AudioIntelligence:
             log.log_error('TRANSLATE', f'Whisper translate failed: {e}')
             return []
         finally:
-            try:
-                os.remove(audio_path)
-            except Exception:
-                pass
+            if not shared:
+                try:
+                    os.remove(audio_path)
+                except OSError:
+                    pass
 
 

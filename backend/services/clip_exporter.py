@@ -1,14 +1,16 @@
 import asyncio
+from collections import deque
 import glob
 import json
 import logging
 import math
 import os
 import platform
-import subprocess
-
 import re
+import subprocess
+from uuid import uuid4
 
+_EXPORT_ROOT = "/data/outputs"
 _IS_WINDOWS = platform.system() == "Windows"
 _IS_MACOS = platform.system() == "Darwin"
 
@@ -20,6 +22,7 @@ try:
 except Exception:
     pass
 
+from backend.services.crop_path import _simplify_track_to_budget, linear_crop_expr
 from backend.config import settings as app_settings
 from backend import database
 from backend.services.caption_text import strip_cue_timestamps
@@ -2139,7 +2142,7 @@ def _compute_safe_range(src_ratio: float, target_ratio: float, edge_buffer: int 
     )
 
 
-def _safe_subject_x(sx: int, margin: int = 10, src_ratio: float = 0, target_ratio: float = 0) -> int:
+def _safe_subject_x(sx: float, margin: int = 10, src_ratio: float = 0, target_ratio: float = 0) -> float:
     """Clamp subject_x to safe range, dynamically if aspect ratios provided.
 
     When src_ratio and target_ratio are provided, computes the safe range
@@ -2150,11 +2153,11 @@ def _safe_subject_x(sx: int, margin: int = 10, src_ratio: float = 0, target_rati
     """
     if src_ratio > 0 and target_ratio > 0:
         lo, hi = _compute_safe_range(src_ratio, target_ratio)
-        return max(lo, min(hi, round(sx)))
-    return max(margin, min(100 - margin, round(sx)))
+        return max(lo, min(hi, round(sx, 1)))
+    return max(margin, min(100 - margin, round(sx, 1)))
 
 
-def _center_crop_offset(sx: int, src_w: int, crop_w: int) -> int:
+def _center_crop_offset(sx: float, src_w: int, crop_w: int) -> int:
     """Compute horizontal crop offset that centers the subject in the output.
 
     Places the crop window so that the subject (at sx% of src_w) ends up
@@ -2175,7 +2178,7 @@ def _center_crop_offset(sx: int, src_w: int, crop_w: int) -> int:
 
 
 def _verify_face_centering(
-    sx: int, src_w: int, crop_w: int,
+    sx: float, src_w: int, crop_w: int,
     label: str = "",
 ) -> int:
     """Verify the face is well-centered in the crop and adjust if needed.
@@ -3463,45 +3466,73 @@ def _piecewise_time_expr(points: list[tuple[float, float]], smooth: bool = True,
 
 
 def build_zoom_crop_filter(
-    subject_keyframes: list[tuple[float, int]],
+    subject_keyframes: list[tuple[float, float]],
     zoom_keyframes: list[tuple[float, float]],
     src_w: int,
     src_h: int,
     crop_w0: int,
     crop_h0: int,
     y_offset0: int,
+    out_w: int = 0,
+    out_h: int = 0,
 ) -> str:
-    """Build a time-varying ``crop=`` filter with motivated zoom (item 10).
+    """Follow the subject, scale once per frame, then trim to fixed output.
 
-    The base crop is ``crop_w0 × crop_h0`` at ``y_offset0``. A per-time zoom
-    factor ``z(t) ≥ 1`` (from ``zoom_keyframes``) shrinks the crop about the
-    subject center, producing a push-in; the following ``scale`` back to the
-    output size enlarges the subject. ``subject_keyframes`` give the subject's
-    horizontal position (0-100%) so the zoomed crop stays centered on them.
-
-    Returns an ffmpeg ``crop=w:h:x:y`` string using the ``t`` / ``in_w`` /
-    ``in_h`` variables. Pure and unit-testable (no ffmpeg invocation).
+    FFmpeg evaluates crop width and height at filter configuration time.
+    Putting t there freezes the zoom, even when the graph parses. Scale's
+    eval=frame preserves source timing, including variable-rate footage.
     """
-    # Subject center in source pixels over time.
-    centers = [(float(t), _safe_subject_x(sx) / 100.0 * src_w)
-               for (t, sx) in (subject_keyframes or [(0.0, 50)])]
-    center_expr = _piecewise_time_expr(centers, smooth=True)
-    # Zoom factor over time (clamp to >= 1.0 so we only ever punch in here).
-    zpts = [(float(t), max(1.0, float(s))) for (t, s) in (zoom_keyframes or [(0.0, 1.0)])]
-    z_expr = f"max(1.0,{_piecewise_time_expr(zpts, smooth=True)})"
+    w, h = out_w or crop_w0, out_h or crop_h0
+    x = _build_crop_x_expr(subject_keyframes or [(0.0, 50)], src_w - crop_w0,
+                           src_w, crop_w0, force_linear=True)
+    points = [(float(t), max(1.0, float(z))) for t, z in zoom_keyframes]
+    points = _simplify_track_to_budget(_collapse_runs_keep_ends(points), 20)
+    z = _piecewise_time_expr(points or [(0.0, 1.0)]).replace(",", "\\,")
+    # Only scale the visible crop. Explicit dimensions keep rounding local
+    # to each axis, and the final crop keeps the encoder dimensions constant.
+    return (f"crop={crop_w0}:{crop_h0}:{x}:{y_offset0},"
+            f"scale=ceil({w}*({z})/2)*2:ceil({h}*({z})/2)*2:eval=frame,"
+            f"crop={w}:{h}:(in_w-out_w)/2:(in_h-out_h)/2,setsar=1")
 
-    cw = f"floor(({crop_w0})/({z_expr})/2)*2"
-    ch = f"floor(({crop_h0})/({z_expr})/2)*2"
-    # Keep the subject centered horizontally; keep the base vertical framing
-    # (y_offset0) but re-center the shrink about the base crop's center.
-    x = f"clip(({center_expr})-({cw})/2,0,in_w-({cw}))"
-    base_cy = y_offset0 + crop_h0 / 2.0
-    y = f"clip({base_cy:.2f}-({ch})/2,0,in_h-({ch}))"
-    return f"crop={cw}:{ch}:{x}:{y}"
+
+def _collapse_runs_keep_ends(offsets: list, min_jump: float = 0.0) -> list:
+    """Collapse runs of equal values without losing where a hold ENDS.
+
+    For an interpolated (linear / eased) track the LAST knot of a run is what
+    says "the hold ends here". Keeping just the first knot of each run — which
+    is lossless only for step interpolation — turned
+
+        (0.0, A) (8.8, A) (10.0, B)      hold until 8.8 s, then move
+
+    into (0.0, A) (10.0, B): a move that starts at t=0 and spans the whole
+    hold. It also deleted the first half of every 1 ms scene-cut pair, so a
+    hard cut rendered as a slide across the frame.
+
+    ``min_jump`` separates a real hold from quantization. Subject positions
+    arrive as whole percents, so a slow pan reads 30,30,30,31,31,31,32…;
+    those one-step runs are a rounded ramp, not holds, and are still reduced
+    to their first knot so the pan interpolates smoothly instead of
+    stair-stepping. A run keeps its last knot only when what follows is a
+    cut pair (≤ 2 ms later) or a change of at least ``min_jump``.
+    """
+    n = len(offsets)
+    out = []
+    for i, p in enumerate(offsets):
+        same_prev = i > 0 and offsets[i - 1][1] == p[1]
+        same_next = i < n - 1 and offsets[i + 1][1] == p[1]
+        if same_prev and same_next:
+            continue                                  # interior of a run
+        if same_prev and i < n - 1:
+            # Last knot of a run: keep it only if it ends a real hold.
+            nt, nv = offsets[i + 1]
+            if (nt - p[0]) > 0.002 and abs(nv - p[1]) < min_jump:
+                continue
+        out.append(p)
+    return out
 
 
 def _build_crop_x_expr(
-    keyframes: list[tuple[float, int]],
+    keyframes: list[tuple[float, float]],
     max_offset: int,
     src_w: int = 0,
     crop_w: int = 0,
@@ -3542,7 +3573,7 @@ def _build_crop_x_expr(
     # src_ratio = src_w / src_h
     # However, we don't have src_h here. Since the keyframes are already
     # clamped by the pipeline, just pass the values through with centering.
-    def _sx_to_offset(sx: int) -> int:
+    def _sx_to_offset(sx: float) -> int:
         """Convert subject_x to a centering crop offset.
 
         In step_mode (frontend keyframes), use _center_crop_offset directly —
@@ -3574,41 +3605,74 @@ def _build_crop_x_expr(
         return str(offset)
 
     offsets = [(t, _sx_to_offset(sx)) for t, sx in keyframes]
+    all_offsets = offsets
 
     # Collapse consecutive identical offsets — many keyframes may map to
     # the same pixel offset (e.g., cluster-snapped positions).  Keeping
     # only the first of each run halves expression nesting in practice.
+    # NOTE: this form is lossless ONLY for step interpolation (hold until
+    # the next knot). It is used below for the step build and to decide the
+    # interpolation mode; interpolated builds use _collapse_runs_keep_ends.
     collapsed: list[tuple[float, int]] = [offsets[0]]
     for i in range(1, len(offsets)):
         if offsets[i][1] != collapsed[-1][1]:
             collapsed.append(offsets[i])
     if collapsed[-1] != offsets[-1]:
         collapsed.append(offsets[-1])  # ensure final time is present
-    if len(collapsed) < len(offsets):
-        logger.info(
-            "[SubjectTracking] _build_crop_x_expr: collapsed %d → %d offsets (removed consecutive duplicates)",
-            len(offsets), len(collapsed),
-        )
-    offsets = collapsed
 
-    # FFmpeg nested if() expressions have a depth limit (~100-200 depending
-    # on build).  If we still have too many offsets, downsample to stay safe.
-    # Evenly-spaced index selection (always including first + last) — the old
-    # integer-step walk (step = (n-2)//78) rounded to step=1 for any count
-    # under ~158, silently keeping ALL knots and shipping 100+-deep nested
-    # expressions on dense tracks.
+    # FFmpeg's expression parser rejects nesting deeper than 100 levels
+    # ("Missing ')' or too many args"), and each knot adds one level, so the
+    # step/eased chains are held to MAX_EXPR_DEPTH knots. Linear uses a tree.
     MAX_EXPR_DEPTH = 80
-    if len(offsets) > MAX_EXPR_DEPTH:
-        idxs = sorted({
-            round(i * (len(offsets) - 1) / (MAX_EXPR_DEPTH - 1))
-            for i in range(MAX_EXPR_DEPTH)
-        })
-        sampled = [offsets[i] for i in idxs]
-        logger.warning(
-            "[SubjectTracking] _build_crop_x_expr: downsampled %d → %d offsets (FFmpeg expression depth limit)",
-            len(offsets), len(sampled),
-        )
-        offsets = sampled
+
+    # Interpolation mode — decided from the first-of-run count exactly as
+    # before, so no track changes mode because of the run-end fix below.
+    linear_mode = force_linear or min(len(collapsed), MAX_EXPR_DEPTH) > 40
+
+    if step_mode and not linear_mode:
+        # Step build: first-of-run collapse is exact here.
+        if len(collapsed) < len(offsets):
+            logger.info(
+                "[SubjectTracking] _build_crop_x_expr: collapsed %d → %d offsets (removed consecutive duplicates)",
+                len(offsets), len(collapsed),
+            )
+        offsets = collapsed
+        if len(offsets) > MAX_EXPR_DEPTH:
+            idxs = sorted({
+                round(i * (len(offsets) - 1) / (MAX_EXPR_DEPTH - 1))
+                for i in range(MAX_EXPR_DEPTH)
+            })
+            sampled = [offsets[i] for i in idxs]
+            logger.warning(
+                "[SubjectTracking] _build_crop_x_expr: downsampled %d → %d offsets (FFmpeg expression depth limit)",
+                len(offsets), len(sampled),
+            )
+            offsets = sampled
+    else:
+        # Linear / eased build: a run's LAST knot marks where the hold ends
+        # and must survive (see _collapse_runs_keep_ends). Dropping it made a
+        # hold-then-cut render as a slide spanning the whole hold, and a
+        # hold-then-pan start moving at the beginning of the hold.
+        # One whole-percent step of subject position, in pixels. Runs that
+        # differ by a single step are a quantized slow pan, not holds.
+        _step_px = (src_w / 100.0) if src_w > 0 else (max_offset / 100.0)
+        offsets = _collapse_runs_keep_ends(all_offsets, min_jump=1.5 * _step_px)
+        if len(offsets) < len(all_offsets):
+            logger.info(
+                "[SubjectTracking] _build_crop_x_expr: collapsed %d → %d offsets (kept both ends of each hold)",
+                len(all_offsets), len(offsets),
+            )
+        if not linear_mode and len(offsets) > MAX_EXPR_DEPTH:
+            # Over the depth limit: keep the knots that matter most (cut
+            # pairs, hold ends, then curvature) instead of evenly-spaced
+            # indices, which are blind to what they discard.
+            simplified = _simplify_track_to_budget(offsets, MAX_EXPR_DEPTH)
+            logger.warning(
+                "[SubjectTracking] _build_crop_x_expr: simplified %d → %d offsets "
+                "(FFmpeg expression depth limit; largest deviations kept first)",
+                len(offsets), len(simplified),
+            )
+            offsets = simplified
 
     # Dense keyframe sets (a sampled camera track — the frontend's dense
     # subject track or a cached RenderPlan motion_path) interpolate LINEARLY
@@ -3616,13 +3680,13 @@ def _build_crop_x_expr(
     # depth-limit downsampling above — turned a smooth camera move into
     # ~0.5s stair-jumps (visible lurching side to side in the export that
     # the preview, riding the dense track, never showed). Linear has the
-    # same expression depth as step and converges to the dense track.
+    # logarithmic depth and converges to the dense track.
     # Smoothstep on a dense track is also wrong (it triples nesting depth
     # and S-curves every half-second hop), so both modes collapse to linear.
     # Prebaked SmoothDamp tracks (force_linear) and any dense set are linked
     # LINEARLY — the samples already encode the eased curve, so smoothstep
     # per-segment would double-ease and pulse the glide.
-    linear_mode = force_linear or len(offsets) > 40
+    # (``linear_mode`` was decided above, before run ends were restored.)
     if linear_mode:
         logger.info(
             "[SubjectTracking] _build_crop_x_expr: %s — using piecewise-linear "
@@ -3644,17 +3708,7 @@ def _build_crop_x_expr(
     expr = str(offsets[-1][1])
 
     if linear_mode:
-        # Piecewise-linear ramp between knots — same nesting depth as step.
-        for i in range(len(offsets) - 2, -1, -1):
-            t0, off0 = offsets[i]
-            t1, off1 = offsets[i + 1]
-            dt = t1 - t0
-            if dt <= 0 or off0 == off1:
-                segment = str(off0)
-            else:
-                segment = (f"{off0}+{off1 - off0}"
-                           f"*clip((t-{t0:.3f})/{dt:.3f}\\,0\\,1)")
-            expr = f"if(lt(t\\,{t1:.3f})\\,{segment}\\,{expr})"
+        expr = linear_crop_expr(offsets)
     elif step_mode:
         # Step function: hold each offset until the next keyframe (matches
         # frontend interpolateSubjectX() exactly — instant snap, no easing)
@@ -3673,7 +3727,7 @@ def _build_crop_x_expr(
             t0, off0 = offsets[i]
             t1, off1 = offsets[i + 1]
             dt = t1 - t0
-            if dt <= 0 or off0 == off1:
+            if dt < 0.0005 or off0 == off1:
                 segment = str(off0)
             else:
                 d_off = off1 - off0
@@ -4642,6 +4696,7 @@ def _build_filter_chain(
         out_w = out_w - (out_w % 2)
         out_h = out_h - (out_h % 2)
 
+        _zoom_active = False
         if abs(src_ratio - target_ratio) > 0.01:
             if target_ratio < src_ratio:
                 # Crop width (e.g. 16:9 → 9:16: need narrower crop)
@@ -4711,7 +4766,7 @@ def _build_filter_chain(
                 _zoom_kf_src = subject_keyframes if subject_keyframes else [(0.0, subject_x)]
                 zoom_crop = build_zoom_crop_filter(
                     _zoom_kf_src, list(zoom_keyframes),
-                    src_w, src_h, crop_w, crop_h, y_offset,
+                    src_w, src_h, crop_w, crop_h, y_offset, out_w, out_h,
                 )
                 filters.append(zoom_crop)
                 logger.info(
@@ -4780,7 +4835,8 @@ def _build_filter_chain(
                     sx, x_offset, subject_pixel, crop_center, centering_error, crop_w, crop_h,
                 )
 
-        filters.append(f"scale={out_w}:{out_h}")
+        if not _zoom_active:
+            filters.append(f"scale={out_w}:{out_h}")
 
         # ── Centering verification for preview-export parity ──
         # Only runs when a crop actually happened (src_ratio != target_ratio).
@@ -6255,7 +6311,7 @@ async def export_clip(
                 pass
 
     clip_dur = end - start
-    output_dir = f"/data/outputs/{job_id}/clips"
+    output_dir = f"{_EXPORT_ROOT}/{job_id}/clips"
     os.makedirs(output_dir, exist_ok=True)
 
     # Profanity censor (audio half): snapshot the UNMASKED segments now —
@@ -6291,14 +6347,10 @@ async def export_clip(
             output_dir, f"[{quality_tag}] clip_{clip_id}_{int(start)}_{int(end)}.mp4"
         )
 
-    # Delete any pre-existing output file to ensure we never serve a stale
-    # export from a previous run (same clip title → same filename).
-    if os.path.exists(output_path):
-        try:
-            os.remove(output_path)
-            logger.info("Removed stale output file: %s", output_path)
-        except OSError as e:
-            logger.warning("Could not remove stale output: %s", e)
+    # Keep any last successful export intact until encoding, QA and censoring
+    # all finish. A unique path also isolates concurrent exports of one clip.
+    final_path = output_path
+    output_path = os.path.join(output_dir, f".export-{uuid4().hex}.mp4")
 
     def _check_cancel():
         if cancel_event and cancel_event.is_set():
@@ -6769,38 +6821,6 @@ async def export_clip(
 
         _check_cancel()
 
-        # ── RenderPlan-based export path ──
-        # When USE_RENDER_PLAN is enabled and reframe segments are available,
-        # build the RenderPlan and use the FFmpeg filter builder for the crop/reframe
-        # portion. This ensures the export matches the Canvas preview exactly.
-        _render_plan_used = False
-        try:
-            from backend.services.render_plan import USE_RENDER_PLAN
-            if USE_RENDER_PLAN and subject_scenes and aspect_ratio:
-                from backend.services.compat_stubs import build_render_plan
-                from backend.services.ffmpeg_filter_builder import build_ffmpeg_command as _build_rp_cmd, cleanup_filter_script
-                _rp_segments = _extract_render_plan_segments(subject_scenes)
-                if _rp_segments:
-                    _rp_plan = build_render_plan(
-                        segments=_rp_segments,
-                        source_width=video_width,
-                        source_height=video_height,
-                        source_fps=30.0,
-                        target_aspect=aspect_ratio,
-                        clip_range=(start, end),
-                    )
-                    logger.info(
-                        "[RenderPlan] Built plan for clip %s: %d ops, %.1fs duration",
-                        clip_id, len(_rp_plan.ops), _rp_plan.total_duration_sec,
-                    )
-                    _render_plan_used = True
-        except Exception as rp_exc:
-            logger.warning(
-                "[RenderPlan] Failed to build plan for clip %s, falling back to legacy: %s",
-                clip_id, rp_exc,
-            )
-            _render_plan_used = False
-
         if needs_filters:
             # Build subject keyframes for dynamic crop tracking
             keyframes = None
@@ -6887,7 +6907,7 @@ async def export_clip(
                 keyframes = []
                 for kf in _sorted_kfs:
                     _t = round(float(kf.get("time", 0)), 3)
-                    _x = int(round(kf.get("x", 50)))
+                    _x = round(float(kf.get("x", 50)), 1)
                     if kf.get("snap") and keyframes and _t - keyframes[-1][0] > 0.002:
                         keyframes.append((round(_t - 0.001, 3), keyframes[-1][1]))
                     keyframes.append((_t, _x))
@@ -7582,8 +7602,11 @@ async def export_clip(
 
             # Resolve encoding params from quality preset (fallback to config)
             qp = QUALITY_PRESETS.get(export_quality, QUALITY_PRESETS["1080p"])
-            enc_crf = qp["crf"]
-            enc_preset = qp["preset"]
+            # FFmpeg otherwise auto-sizes every decoder and filter graph
+            # independently, multiplying CPU and memory on parallel exports.
+            threads = max(0, int(app_settings.FFMPEG_THREADS))
+            filter_args = ["-filter_threads", str(threads),
+                           "-filter_complex_threads", str(threads)] if threads else []
 
             # ── Per-segment speed via multi-input→setpts/atempo→concat ───
             # The previous split→trim→concat approach caused FFmpeg to
@@ -7620,6 +7643,8 @@ async def export_clip(
                 # HW decode args go before each -i so the decoder is
                 # initialised per-input (required for multi-input).
                 _hw_dec = _gpu_decode_args_for_filter()
+                if threads and not _hw_dec:
+                    _hw_dec = ["-threads:v", str(max(1, threads // max(1, n)))]
                 input_args: list[str] = []
                 for i, tl in enumerate(timeline):
                     abs_start = start + tl["start"]
@@ -7783,12 +7808,12 @@ async def export_clip(
 
                 full_fc = ";".join(fc_lines)
                 logger.info(
-                    "Per-segment speed filter_complex for clip %s:\n%s",
-                    clip_id, full_fc,
+                    "Per-segment speed filter_complex for clip %s: %d characters",
+                    clip_id, len(full_fc),
                 )
 
                 cmd = [
-                    "ffmpeg", "-y",
+                    "ffmpeg", "-y", *filter_args,
                 ] + input_args + [
                     "-filter_complex", full_fc,
                 ] + map_args + [
@@ -7797,7 +7822,7 @@ async def export_clip(
                 ]
                 if _has_audio:
                     cmd += ["-c:a", "aac", "-b:a", "192k"]
-                cmd += ["-avoid_negative_ts", "make_zero"]
+                cmd += ["-use_editlist", "1"]
                 if app_settings.FFMPEG_FASTSTART:
                     cmd += ["-movflags", "+faststart"]
                 cmd += ["-progress", "pipe:1"]
@@ -7923,8 +7948,9 @@ async def export_clip(
                 # one of the last OUTPUT options (before the output file).
                 output_dur = (end - start) / speed if has_speed else (end - start)
                 cmd = [
-                    "ffmpeg", "-y",
+                    "ffmpeg", "-y", *filter_args,
                     *_gpu_decode_args_for_filter(),
+                    "-threads:v", str(threads),
                     "-ss", str(start),
                     "-t", str(end - start),      # INPUT -t: raw source duration
                     "-i", video_path,
@@ -8062,7 +8088,7 @@ async def export_clip(
                     *_gpu_encode_args(qp, export_quality),
                     "-threads", str(app_settings.FFMPEG_THREADS),
                     "-c:a", "aac", "-b:a", "192k",
-                    "-avoid_negative_ts", "make_zero",
+                    "-use_editlist", "1",
                 ]
                 if app_settings.FFMPEG_FASTSTART:
                     cmd += ["-movflags", "+faststart"]
@@ -8102,10 +8128,9 @@ async def export_clip(
             if "-filter_complex" in cmd:
                 _fc_idx = cmd.index("-filter_complex") + 1
                 if _fc_idx < len(cmd):
-                    logger.info("FILTER_COMPLEX for clip %s:\n%s", clip_id, cmd[_fc_idx].replace(";", ";\n"))
+                    logger.info("FILTER_COMPLEX for clip %s:\n%s", clip_id, cmd[_fc_idx][:1500].replace(";", ";\n"))
 
-            logger.info("FFmpeg export command for clip %s: %s", clip_id, " ".join(cmd))
-            logger.info("FFmpeg filter chain for clip %s: %s", clip_id, vf or "(none)")
+            logger.info("FFmpeg export command for clip %s: %s", clip_id, " ".join(a if len(a) < 1500 else f"<{len(a)} chars>" for a in cmd))
             _enc_label = get_encoder_label()
             await _notify(f"Encoding clip {clip_id} via {_enc_label} — filters ({filter_desc})...")
 
@@ -8127,7 +8152,7 @@ async def export_clip(
                 _clip_dur = (end - start)
             _last_notify_time = _enc_start
             _current_out_time = 0.0
-            _stderr_chunks: list[bytes] = []
+            _stderr_chunks = deque(maxlen=32)
 
             async def _drain_stderr():
                 while True:
@@ -8295,7 +8320,7 @@ async def export_clip(
                         stderr=asyncio.subprocess.PIPE,
                     )
                     _enc_start2 = _time.monotonic()
-                    _stderr_chunks2: list[bytes] = []
+                    _stderr_chunks2 = deque(maxlen=32)
 
                     async def _drain_stderr2():
                         while True:
@@ -8344,7 +8369,9 @@ async def export_clip(
                 "-i", video_path,
                 "-t", str(end - start),
                 "-c", "copy",
-                "-avoid_negative_ts", "make_zero",
+                # Preserve pre-roll as hidden decoder frames. Shifting negative
+                # timestamps to zero exposed the preceding GOP on non-key cuts.
+                "-use_editlist", "1",
             ]
             if app_settings.FFMPEG_FASTSTART:
                 cmd += ["-movflags", "+faststart"]
@@ -8382,7 +8409,7 @@ async def export_clip(
                     *_gpu_encode_args(fb_qp, export_quality),
                     "-threads", str(app_settings.FFMPEG_THREADS),
                     "-c:a", "aac", "-b:a", "192k",
-                    "-avoid_negative_ts", "make_zero",
+                    "-use_editlist", "1",
                 ]
                 if app_settings.FFMPEG_FASTSTART:
                     cmd += ["-movflags", "+faststart"]
@@ -8443,7 +8470,9 @@ async def export_clip(
                 logger.info("Censor: no blocked words in %.1f-%.1fs — audio "
                             "unchanged", start, end)
 
-        logger.info(f"Exported clip {clip_id} to {output_path}")
+        _check_cancel()
+        os.replace(output_path, final_path)
+        logger.info(f"Exported clip {clip_id} to {final_path}")
 
         # Drop a CSV SEO sidecar next to the MP4 so the user gets the clip's
         # viral score, title, caption, hashtags, recommended platform,
@@ -8456,7 +8485,7 @@ async def export_clip(
                 _job = await database.load_job(job_id)
                 if _job is not None:
                     write_clip_seo_sidecar(
-                        _job, clip_id, output_path,
+                        _job, clip_id, final_path,
                         export_info={
                             "start": start,
                             "end": end,
@@ -8471,9 +8500,15 @@ async def export_clip(
             except Exception as _seo_err:  # pragma: no cover — best-effort
                 logger.warning("SEO sidecar generation skipped: %s", _seo_err)
 
-        return output_path
+        return final_path
 
     finally:
+        try:
+            os.unlink(output_path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            logger.warning("Could not remove incomplete export %s: %s", output_path, exc)
         # Clean up temp ASS file
         if ass_path and os.path.exists(ass_path):
             try:

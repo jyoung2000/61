@@ -46,6 +46,39 @@ _NLLB_CUDA_MIN_FREE_GB = 1.8           # 600M: ~1 GB weights + workspace + margi
 _NLLB_1P3B_CUDA_MIN_FREE_GB = 2.4      # 1.3B: ~1.5 GB weights + workspace + margin
 
 
+def _cpu_thread_options(settings):
+    """Divide physical CPUs across Opus workers, respecting container limits."""
+    logical = os.cpu_count() or 1
+    try:
+        import psutil
+        cores = psutil.cpu_count(logical=False)
+    except (ImportError, OSError, NotImplementedError):
+        cores = None
+    cores = cores or max(1, logical // 2)
+    try:
+        cores = min(cores, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        pass
+    try:
+        with open("/sys/fs/cgroup/cpu.max") as f:
+            quota, period = f.read().split()
+        if quota != "max":
+            cores = min(cores, max(1, int(quota) // int(period)))
+    except (OSError, ValueError, ZeroDivisionError):
+        pass
+    return _thread_options(settings, cores)
+
+
+def _thread_options(settings, cores):
+    inter = int(getattr(settings, "NMT_CT2_INTER_THREADS", 0) or 0)
+    intra = int(getattr(settings, "NMT_CT2_INTRA_THREADS", 0) or 0)
+    if inter <= 0:
+        inter = max(1, min(4, cores))
+    if intra <= 0:
+        intra = max(1, cores // inter)
+    return {"inter_threads": inter, "intra_threads": intra}
+
+
 def _is_nllb_1p3b(model_id: Optional[str]) -> bool:
     """True for the 1.3B-distilled checkpoint (larger disk + VRAM footprint)."""
     return "1.3b" in (model_id or "").lower()
@@ -961,6 +994,7 @@ class OpusMTTranslator:
         self.model_template = model_template
         self._translator = None
         self._tokenizer = None
+        self._target_tokenizer = None
         self._loaded = False
 
     @classmethod
@@ -1027,19 +1061,7 @@ class OpusMTTranslator:
                             free_gb, min_free_gb)
             except Exception:
                 device = "cpu"
-        # Worker parallelism (CPU): translate_batch() now sends REAL multi-
-        # example batches, and inter_threads workers decode sub-batches
-        # concurrently — this is where the per-cue → batched rewrite's
-        # wall-time win comes from on a multi-core host. 0 = auto (half the
-        # cores, capped at 4, so the pipeline's other stages keep breathing
-        # room). On CUDA a single worker is correct.
-        inter = int(getattr(_s, "NMT_CT2_INTER_THREADS", 0) or 0)
-        if inter <= 0:
-            inter = max(1, min(4, (os.cpu_count() or 4) // 2))
-        intra = int(getattr(_s, "NMT_CT2_INTRA_THREADS", 0) or 0)
-        kwargs = {"inter_threads": inter} if device == "cpu" else {}
-        if device == "cpu" and intra > 0:
-            kwargs["intra_threads"] = intra
+        kwargs = _cpu_thread_options(_s) if device == "cpu" else {}
         compute = "int8_float16" if device == "cuda" else "int8"
 
         def _load(dev, ct, kw):
@@ -1059,7 +1081,7 @@ class OpusMTTranslator:
                     "(slower but safe)", e)
                 device = "cpu"
                 self._translator = _load(
-                    "cpu", "int8", {"inter_threads": inter})
+                    "cpu", "int8", _cpu_thread_options(_s))
             else:
                 raise
         self._device = device
@@ -1073,7 +1095,18 @@ class OpusMTTranslator:
             raise FileNotFoundError(f"SentencePiece tokenizer missing in {path}")
         self._tokenizer = spm.SentencePieceProcessor()
         self._tokenizer.load(tok_file)
+        # Marian pairs may have separate source and target vocabularies.
+        # Decoding Spanish pieces with the English model leaks literal ▁ marks.
+        target_file = os.path.join(path, "target.spm")
+        if os.path.isfile(target_file):
+            self._target_tokenizer = spm.SentencePieceProcessor()
+            self._target_tokenizer.load(target_file)
         self._loaded = True
+
+    def _decode_target(self, pieces):
+        decoder = self._target_tokenizer or self._tokenizer
+        # Older cached pairs may only have a shared/source tokenizer.
+        return decoder.decode(pieces).replace("▁", " ").strip()
 
     def unload(self):
         if not self._loaded:
@@ -1084,6 +1117,7 @@ class OpusMTTranslator:
             pass
         self._translator = None
         self._tokenizer = None
+        self._target_tokenizer = None
         self._loaded = False
         # Return the VRAM to the pool when the CUDA path was used — the clip
         # judge / Ollama stages that follow want the card back.
@@ -1233,7 +1267,7 @@ class OpusMTTranslator:
                     max_batch_size=8,
                 )
                 for i, o in zip(idxs, outs):
-                    decoded[i] = self._tokenizer.decode(o.hypotheses[0])
+                    decoded[i] = self._decode_target(o.hypotheses[0])
             except Exception as e:
                 logger.warning(
                     "Opus-MT: batched decode failed (%s) — retrying that "
@@ -1243,7 +1277,7 @@ class OpusMTTranslator:
                         o = _ct2_translate_batch(
                             self._translator, [chunk_tokens[i]],
                             beam_size=5, max_decoding_length=chunk_maxdec[i])
-                        decoded[i] = self._tokenizer.decode(o[0].hypotheses[0])
+                        decoded[i] = self._decode_target(o[0].hypotheses[0])
                     except Exception as e2:
                         logger.warning("Opus-MT: translation failed (%s)", e2)
         # Pass 3: reassemble per input text.

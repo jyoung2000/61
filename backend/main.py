@@ -223,6 +223,8 @@ async def _startup_build_stamp():
             logger.info(
                 "GPU compute: torch %s (CUDA build %s) — cuda.is_available()=True, device=%s",
                 _torch.__version__, _cuda_build, _name)
+        elif not _cuda_build and not _settings.GPU_ACCELERATION_ENABLED:
+            logger.info("CPU inference enabled (torch %s)", _torch.__version__)
         elif not _cuda_build:
             logger.error(
                 "GPU compute: torch %s is CPU-ONLY — YOLO-World + face detection "
@@ -243,10 +245,8 @@ async def _startup_build_stamp():
 async def _startup_seed_auth():
     """Ensure the head admin account exists on every boot.
 
-    Seeds ``Jadmin`` / ``Ilovesnoop5994!`` the first time the app runs
-    against an empty auth store. Idempotent on subsequent boots — if
-    the admin already exists, the seeder only normalizes their role
-    and head-admin flag (never the password).
+    The initial password comes from the environment or a private file.
+    Subsequent starts preserve the administrator's password.
     """
     try:
         from backend.app.auth.seed import ensure_head_admin
@@ -287,7 +287,7 @@ async def _startup_sync_ollama_registry():
 
 @app.on_event("startup")
 async def _startup_preload():
-    """Auto-detect GPU and preload Whisper model at startup."""
+    """Auto-detect the GPU and initialize configured model providers."""
     from backend.config import settings as cfg
 
     nvidia_found = False
@@ -430,7 +430,7 @@ async def _startup_preload():
         except Exception:
             pass
 
-        if not user_has_gpu_preference:
+        if not user_has_gpu_preference and 'GPU_ACCELERATION_ENABLED' not in os.environ:
             cfg.GPU_ACCELERATION_ENABLED = True
             cfg.GPU_VENDOR_OVERRIDE = "nvidia"
             logger.info("GPU acceleration auto-enabled (first run): %s", gpu_name)
@@ -537,45 +537,9 @@ async def _startup_preload():
     except Exception as _wu_err:
         logger.warning("Whisper auto-upgrade skipped (non-fatal): %s", _wu_err)
 
-    # Only preload Whisper in-process if we won't use subprocess transcription.
-    # When Ollama is the AI provider, the pipeline runs Whisper in a subprocess
-    # to release CTranslate2's CUDA context (~1.6GB) after transcription.
-    # Preloading here would permanently hold that VRAM, defeating subprocess
-    # isolation and leaving insufficient memory for medium/large models.
-    _use_subprocess_whisper = (
-        cfg.GPU_ACCELERATION_ENABLED
-        and "ollama" in getattr(cfg, "active_provider_chain", [])
-    )
-    if _use_subprocess_whisper:
-        logger.info(
-            "Skipping Whisper preload — subprocess mode active (Ollama primary). "
-            "GPU VRAM stays free for subprocess to load %s model.",
-            cfg.WHISPER_MODEL,
-        )
-        # Populate whisper_device_info for status display without loading the model
-        from backend.services.compat_stubs import _detect_cuda_available, whisper_device_info, is_whisper_model_cached, ensure_whisper_model_downloaded
-        try:
-            cuda_ok, cuda_count, gpu_name, best_idx = _detect_cuda_available()
-            if cuda_ok:
-                whisper_device_info.update({
-                    "device": "cuda",
-                    "compute_type": "float16",
-                    "gpu_name": gpu_name,
-                    "device_index": best_idx,
-                })
-                logger.info("Whisper will use GPU in subprocess: %s (float16)", gpu_name)
-        except Exception:
-            pass
-        # Pre-download the configured Whisper model in background if not cached.
-        # This ensures the model is ready when the user starts their first analysis.
-        if not is_whisper_model_cached(cfg.WHISPER_MODEL):
-            logger.info("Whisper model '%s' not cached — starting background download", cfg.WHISPER_MODEL)
-            def _bg_download():
-                ensure_whisper_model_downloaded(cfg.WHISPER_MODEL, timeout=600)
-            threading.Thread(target=_bg_download, daemon=True, name="whisper-startup-download").start()
-    else:
-        from backend.services.compat_stubs import preload_model
-        threading.Thread(target=preload_model, daemon=True).start()
+    # AudioIntelligence loads the configured model on demand and caches it
+    # across jobs. Avoid starting a second preload thread at server boot.
+    logger.info("Whisper model %s will load on demand", cfg.WHISPER_MODEL)
 
     # Pull Ollama models in the background only if Ollama is in the fallback chain.
     # When cloud providers are primary, only pull the configured Ollama models
@@ -1208,16 +1172,30 @@ try:
     clipai_mcp = FastMCP(
         name="ClipAI",
         stateless_http=True,
+        streamable_http_path="/",
     )
 
     # Import and register MCP tools
     from backend.mcp_tools import register_tools
     register_tools(clipai_mcp)
 
+    from contextlib import asynccontextmanager
+
+    # Starlette only dispatches ASGI lifespan to the root application.
+    # Enter the mounted server's task group alongside existing startup hooks.
+    _api_lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def _with_mcp_lifespan(application):
+        async with _api_lifespan(application) as state:
+            async with clipai_mcp.session_manager.run():
+                yield state
+
     app.mount("/mcp", clipai_mcp.streamable_http_app())
+    app.router.lifespan_context = _with_mcp_lifespan
     logger.info("MCP server mounted at /mcp")
-except ImportError:
-    logger.warning("mcp package not installed — MCP endpoint disabled. Install with: pip install 'mcp>=1.8.0'")
+except ImportError as exc:
+    logger.warning("MCP endpoint disabled due to import failure: %s", exc)
 except Exception as exc:
     logger.warning("Failed to mount MCP server: %s", exc)
 

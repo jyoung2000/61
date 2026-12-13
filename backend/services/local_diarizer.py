@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import logging
 import os
-import subprocess
 import tempfile
 from typing import Dict, List, Optional
 
@@ -410,17 +409,12 @@ class LocalEmbeddingDiarizer:
         raise _last_err
 
     def _extract_audio(self, media_path: str) -> Optional[str]:
-        audio_path = os.path.join(tempfile.gettempdir(), "clipai_diarize_audio.wav")
+        from backend.services.reframer_audio import _extract_pass_audio
         try:
-            subprocess.run(
-                ["ffmpeg", "-y", "-i", media_path, "-vn", "-acodec", "pcm_s16le",
-                 "-ar", "16000", "-ac", "1", audio_path],
-                capture_output=True, timeout=180,
-            )
+            return _extract_pass_audio(media_path, "clipai_diarize_")
         except Exception as e:
             logger.warning("Local diarizer: audio extraction failed (%s)", e)
             return None
-        return audio_path if os.path.exists(audio_path) else None
 
     def diarize(self, media_path: str, speech_segments,
                 duration_ms: int = 0, num_speakers: Optional[int] = None) -> Dict[int, str]:
@@ -439,17 +433,14 @@ class LocalEmbeddingDiarizer:
             logger.info("Local diarizer: deps unavailable (%s)", e)
             return {}
 
-        audio_path = self._extract_audio(media_path)
+        from backend.services.reframer_audio import _shared_job_audio
+        shared = _shared_job_audio(media_path, duration_ms)
+        audio_path = shared or self._extract_audio(media_path)
         if not audio_path:
             return {}
 
         try:
             model = self._load_model()
-        except Exception as e:
-            logger.warning("Local diarizer: model load failed (%s) — falling back", e)
-            return {}
-
-        try:
             wav, sr = torchaudio.load(audio_path)
             if wav.dim() > 1 and wav.shape[0] > 1:
                 wav = wav.mean(dim=0, keepdim=True)
@@ -497,7 +488,8 @@ class LocalEmbeddingDiarizer:
             logger.warning("Local diarizer: diarization failed (%s) — falling back", e)
             return {}
         finally:
-            try:
-                os.remove(audio_path)
-            except Exception:
-                pass
+            if not shared:
+                try:
+                    os.remove(audio_path)
+                except OSError:
+                    pass

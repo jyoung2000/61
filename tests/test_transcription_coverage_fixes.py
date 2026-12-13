@@ -218,7 +218,8 @@ def _capture_client(sidecar, monkeypatch):
                        no_repeat_ngram_size=0, log_prob_threshold=-1.0,
                        compression_ratio_threshold=2.4,
                        hallucination_silence_threshold=None, language=None,
-                       initial_prompt=None, temperature=0.0):
+                       initial_prompt=None, temperature=0.0, task="transcribe"):
+            assert task == "transcribe"
             captured.clear()
             captured.update({
                 "beam_size": beam_size,

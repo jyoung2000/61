@@ -61,9 +61,9 @@ jobs:
           # Install the CPU torch wheel FIRST so `-r requirements.txt` treats
           # torch==2.5.1 as already satisfied and does NOT pull the multi-GB CUDA
           # (nvidia-*-cu12) wheel stack from PyPI (mirrors the CPU Dockerfile).
-          pip install --retries 5 --timeout 120 torch==2.5.1 torchaudio==2.5.1 \
+          pip install --retries 5 --timeout 120 torch==2.5.1 torchaudio==2.5.1 torchvision==0.20.1 \
             --index-url https://download.pytorch.org/whl/cpu
-          pip install --retries 5 --timeout 120 -r backend/requirements.txt
+          pip install --retries 5 --timeout 120 -c backend/constraints-cpu.txt -r backend/requirements.txt
           pip install pytest
       - name: Run offline unit tests
         run: |
@@ -84,6 +84,17 @@ jobs:
             backend/tests/test_repetition_and_timeline.py \
             backend/tests/test_translation_fail_loud.py \
             backend/tests/test_engine_checkpoint.py
+      - name: CPU pipeline and FFmpeg regressions
+        run: |
+          docker compose -f docker-compose.cpu.yml config --quiet
+          python -m pytest -q tests/test_auth.py
+          python -m pytest -q \
+            tests/test_reframe_export_path_20261212.py \
+            tests/test_audio_passes_20261212.py \
+            tests/test_cpu_pipeline.py \
+            backend/tests/test_reframer_zoom_wire_e2e.py \
+            backend/tests/test_translation_context.py \
+            backend/tests/test_render_plan_keyframes.py
       - name: Remote GPU sharing tests
         # Separate invocation: these exercise module-level engine caches and
         # (in minimal envs) stub cv2, so they get their own process instead

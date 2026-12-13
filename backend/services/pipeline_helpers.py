@@ -32,26 +32,16 @@ logger = logging.getLogger(__name__)
 
 # ── Audio preconditioning filter chain (duration-aware) ──────────
 #
-# Whisper transcript coverage improves when the audio is pre-conditioned
-# before ASR: highpass kills rumble, ``afftdn`` (FFT spectral denoise) pulls
-# quiet speech out of constant backgrounds, and ``loudnorm`` lifts off-mic
-# speech into Whisper's sensitive band. But ``afftdn`` is CPU-bound at only a
-# few × realtime — on a 2 h track it alone adds ~15-20 min to the
-# "frame+audio extraction" stage. Since fast GPU frame extraction finishes
-# long before it, the pipeline looks "stuck at faces" (the next step can't
-# start until audio is done) with no VRAM in use. highpass + single-pass
-# loudnorm are far cheaper and carry most of the coverage benefit, so on long
-# videos we drop ONLY ``afftdn`` and keep the rest.
-
 def build_precondition_filters(
     precondition: bool,
     duration_sec: float,
     denoise_max_min: float = 45.0,
+    normalizer: str = "loudnorm",
 ) -> "str | None":
     """Return the ffmpeg ``-af`` chain for audio preconditioning, or ``None``.
 
     ``None`` means "no ``-af`` filter" (plain extraction). When ``precondition``
-    is on this always applies ``highpass`` + ``loudnorm``; the expensive
+    is on this applies highpass and the selected normalizer. The
     ``afftdn`` FFT denoiser is included only when the track is at/under
     ``denoise_max_min`` minutes (``denoise_max_min <= 0`` disables that cap,
     i.e. always denoise).
@@ -69,7 +59,12 @@ def build_precondition_filters(
     dur_min = (duration_sec or 0.0) / 60.0
     if denoise_max_min <= 0 or dur_min <= denoise_max_min:
         filters.append("afftdn=nf=-25")
-    filters.append("loudnorm=I=-18:LRA=11:TP=-1.5")
+    if normalizer == "loudnorm":
+        filters.append("loudnorm=I=-18:LRA=11:TP=-1.5")
+    elif normalizer == "dynaudnorm":
+        filters.append("dynaudnorm=f=250:g=15")
+    elif normalizer != "none":
+        raise ValueError(f"Unknown audio normalizer {normalizer!r}")
     return ",".join(filters)
 
 
@@ -345,6 +340,7 @@ async def _maybe_use_cached_extraction(
     audio_path: str,
     expected_sha: str,
     precomputed_sha: "str | None" = None,
+    audio_filters: "str | None" = None,
 ):
     """Return cached ``(frames, scene_cut_timestamps)`` if the source
     hasn't changed, else ``None``.
@@ -387,6 +383,7 @@ async def _maybe_use_cached_extraction(
     from backend.models import FrameData
 
     sidecar = os.path.join(frames_dir, "manifest.json")
+    data = {}
     timestamps: list[float] = []
     scene_cut_timestamps: list[float] = []
     if os.path.isfile(sidecar):
@@ -398,6 +395,9 @@ async def _maybe_use_cached_extraction(
         except Exception:
             timestamps = []
             scene_cut_timestamps = []
+
+    if audio_filters is not None and (not isinstance(data, dict) or data.get("audio_filters") != audio_filters):
+        return None
 
     if not timestamps or len(timestamps) != len(frame_files):
         # Fall back to filename-index ordering with a 1 s grid placeholder.
@@ -430,6 +430,7 @@ def _write_extraction_manifest(
     frames_dir: str,
     frames,
     scene_cut_timestamps,
+    audio_filters: "str | None" = None,
 ) -> None:
     """Persist a tiny sidecar so future cache hits can rebuild the
     ``FrameData`` list without re-decoding the video.
@@ -439,6 +440,7 @@ def _write_extraction_manifest(
     """
     try:
         manifest = {
+            "audio_filters": audio_filters,
             "timestamps": [float(f.timestamp) for f in (frames or [])],
             "scene_cuts": [float(t) for t in (scene_cut_timestamps or [])],
         }
